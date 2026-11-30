@@ -1,0 +1,22 @@
+# Production configuration for load-uniprot-mapping: a one-shot Job that
+# loads the UniProt <-> dictyBase gene mappings into the Redis hashes
+# GENE2UNIPROT/gene and UNIPROT2NAME/uniprot. graphql-server reads
+# GENE2UNIPROT/gene to resolve a gene before it queries QuickGO.
+#
+# Prerequisites: the redis server (service `redis` in `prod`). The Job
+# reads REDIS_SERVICE_HOST and REDIS_SERVICE_PORT from the Kubernetes
+# service links of that Service. Deploy with
+# `just arangodb deploy-loader --folder load-uniprot-mapping`.
+config:
+  load-uniprot-mapping:properties:
+    appName: load-uniprot-mapping
+    image:
+      name: dictybase/modware-import
+      tag: develop-c84ebd1
+    logLevel: info
+    namespace: prod
+    runner:
+      command: /usr/local/bin/dataloader
+      subcommand: uniprot-mappings
+secretsprovider: gcpkms://projects/dcr-kube1/locations/us-central1/keyRings/dcr-kube1/cryptoKeys/dcr-kube1
+encryptedkey: CiQAMO2WIPylSfpPUbkYi6gwqLnwKQ0fqZCCeGVleiujBn+b12ASSADjx5R/vArdFrbcgblxqS/cgJvjYECDTrGKQoyGMtkML61bs7ZygKd0JAyUc11ZlF3dRikJcy5TOL+H53a8hHn8YCCmjhOfBA==

@@ -5,7 +5,7 @@ config:
     appName: load-uniprot-mapping
     image:
       name: dictybase/modware-import
-      tag: develop-1b2b3e0
+      tag: develop-c84ebd1
     logLevel: debug
     namespace: dev
     runner:

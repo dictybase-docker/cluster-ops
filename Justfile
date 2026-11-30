@@ -327,6 +327,11 @@ test-filestash:
     set -euo pipefail
     "{{ justfile_directory() }}/scripts/test-filestash-recipes.sh"
 
+# Run UniProt mapping recipe contract tests (deploy-loader namespace, verify-uniprot)
+[group('dev-tools')]
+test-uniprot-mapping:
+    "{{ justfile_directory() }}/scripts/test-uniprot-mapping-recipes.sh"
+
 # Run falcon recipe contract tests
 [group('dev-tools')]
 [no-cd]
@@ -378,7 +383,7 @@ test-arangodb-go-integration:
 # Usage: just check
 [group('dev-tools')]
 [no-cd]
-check: lint-recipes test-bootstrap test-postgres-logical test-logto test-gateway test-frontend test-dcr-mcp test-arangodb-mcp test-filestash test-falcon test-tool-versions test-arangodb-finalization test-arangodb-single-db-restore test-cluster-registry test-register-cluster test-backend-scaffold test-backend-prereqs test-backend-bootstrap test-backend-services test-ci-recipes test-pulumi-backend test-datastore-recipes test-cluster-validation test-gcp-converge test-pulumi-automation test-render-tag-deploy build
+check: lint-recipes test-uniprot-mapping test-bootstrap test-postgres-logical test-logto test-gateway test-frontend test-dcr-mcp test-arangodb-mcp test-filestash test-falcon test-tool-versions test-arangodb-finalization test-arangodb-single-db-restore test-cluster-registry test-register-cluster test-backend-scaffold test-backend-prereqs test-backend-bootstrap test-backend-services test-ci-recipes test-pulumi-backend test-datastore-recipes test-cluster-validation test-gcp-converge test-pulumi-automation test-render-tag-deploy build
     #!/usr/bin/env bash
     set -euo pipefail
     just docs docs-lint

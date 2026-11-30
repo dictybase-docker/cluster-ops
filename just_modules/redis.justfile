@@ -119,6 +119,53 @@ verify name="redis" namespace="prod" pool="database" node_count="3":
     fi
     echo "All checks passed."
 
+# Read-only check of the UniProt gene mappings that graphql-server needs for
+# GO annotations. Both hashes must hold a positive field count. The namespace
+# comes from properties.namespace of the load-uniprot-mapping stack file.
+# Usage: just redis verify-uniprot [--namespace <ns>] [--name <name>] [--stack <name>]
+[arg("namespace", long="namespace", short="n", help="Namespace (defaults to properties.namespace; a mismatch fails)")]
+[arg("name", long="name", help="Redis Deployment name (default redis)")]
+[arg("stack", long="stack", short="s", help="Pulumi stack name (defaults to PULUMI_STACK)")]
+[group('redis')]
+[no-cd]
+verify-uniprot namespace="" name="redis" stack="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    STACK=$(just redis _require-stack --stack {{ quote(stack) }})
+    CFG="load-uniprot-mapping/Pulumi.$STACK.yaml"
+    if [[ ! -f "$CFG" ]]; then
+        echo "Error: $CFG does not exist. Author the loader stack config first." >&2
+        exit 1
+    fi
+    NS=$(yq -r '.config."load-uniprot-mapping:properties".namespace // ""' "$CFG")
+    if [[ -z "$NS" ]]; then
+        echo "Error: properties.namespace is not set in $CFG." >&2
+        exit 1
+    fi
+    WANT_NS={{ quote(namespace) }}
+    if [[ -n "$WANT_NS" && "$WANT_NS" != "$NS" ]]; then
+        echo "Error: --namespace '$WANT_NS' does not match properties.namespace '$NS' in $CFG." >&2
+        exit 1
+    fi
+    NAME={{ quote(name) }}
+    failed=0
+    for hash in GENE2UNIPROT/gene UNIPROT2NAME/uniprot; do
+        if ! count=$(kubectl -n "$NS" exec "deploy/$NAME" -c redis -- redis-cli HLEN "$hash" 2>&1); then
+            echo "FAIL  $hash: read failed: $count"
+            failed=$((failed + 1))
+        elif [[ "$count" =~ ^[0-9]+$ && "$count" -gt 0 ]]; then
+            echo "PASS  $hash: $count fields"
+        else
+            echo "FAIL  $hash: expected a positive field count, got '$count'"
+            failed=$((failed + 1))
+        fi
+    done
+    if [[ "$failed" -ne 0 ]]; then
+        echo "ERROR: $failed check(s) failed. Run: just arangodb deploy-loader --folder load-uniprot-mapping" >&2
+        exit 1
+    fi
+    echo "All UniProt mapping checks passed."
+
 # Destroy the Redis stack. Removes the Deployment and Service; the data PVC
 # is deleted too when --delete-pvc yes is passed.
 # Usage: just redis teardown --namespace <ns> --name <name> --delete-pvc yes [--stack <name>]

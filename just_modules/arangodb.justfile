@@ -2399,29 +2399,43 @@ deploy-backup namespace="prod" stack="" retries="90" interval="10":
 # Apply one of the optional loader projects (arangodb-dataloader,
 # load-content-from-s3, load-uniprot-mapping).
 # One command for: stack config check, ensure-stack, preview, apply, Job listing.
+# The namespace comes from properties.namespace of the stack file. An explicit
+# --namespace that does not match it fails before any change.
 # Usage: just arangodb deploy-loader --folder <project> [--namespace <ns>] [--stack <name>]
 [arg("folder", long="folder", short="f", help="Loader project folder (required)")]
-[arg("namespace", long="namespace", short="n", help="Namespace whose Jobs are listed afterwards")]
+[arg("namespace", long="namespace", short="n", help="Namespace (defaults to properties.namespace; a mismatch fails)")]
 [arg("stack", long="stack", short="s", help="Pulumi stack name (defaults to PULUMI_STACK; no dev fallback)")]
 [group('arangodb')]
 [no-cd]
-deploy-loader folder namespace="prod" stack="":
+deploy-loader folder namespace="" stack="":
     #!/usr/bin/env bash
     set -euo pipefail
 
-    FOLDER="{{ folder }}"
-    NS="{{ namespace }}"
+    FOLDER={{ quote(folder) }}
+    WANT_NS={{ quote(namespace) }}
 
     if [[ ! -f "$FOLDER/Pulumi.yaml" ]]; then
         echo "Error: '$FOLDER' is not a Pulumi project (no Pulumi.yaml)." >&2
         exit 1
     fi
 
-    STACK=$(just arangodb _require-stack --stack "{{ stack }}")
+    STACK=$(just arangodb _require-stack --stack {{ quote(stack) }})
+    CFG="$FOLDER/Pulumi.$STACK.yaml"
 
-    if [[ ! -f "$FOLDER/Pulumi.$STACK.yaml" ]]; then
-        echo "Error: $FOLDER/Pulumi.$STACK.yaml does not exist." >&2
-        echo "Loader projects have no production stack config in this repo yet — author it before deploying." >&2
+    if [[ ! -f "$CFG" ]]; then
+        echo "Error: $CFG does not exist." >&2
+        echo "Author the stack config for '$STACK' before deploying." >&2
+        exit 1
+    fi
+
+    PROJECT=$(yq -r '.name' "$FOLDER/Pulumi.yaml")
+    NS=$(yq -r ".config.\"$PROJECT:properties\".namespace // \"\"" "$CFG")
+    if [[ -z "$NS" ]]; then
+        echo "Error: properties.namespace is not set in $CFG." >&2
+        exit 1
+    fi
+    if [[ -n "$WANT_NS" && "$WANT_NS" != "$NS" ]]; then
+        echo "Error: --namespace '$WANT_NS' does not match properties.namespace '$NS' in $CFG." >&2
         exit 1
     fi
 
