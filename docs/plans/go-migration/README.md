@@ -13,6 +13,7 @@ the port-forward tunnel and k3d integration tests.
 | [Wait and poll](wait-poll.md) | `sleep`/`until` loops and `kubectl wait` → `internal/waitfor` | Proposed — needs phase 1 |
 | [GCP converge](gcp-converge.md) | `gcloud` mutations → describe-then-create in `internal/gcp` | Proposed |
 | [Pulumi Automation API](pulumi-automation.md) | Pulumi CLI orchestration → `internal/pulumiauto` | Optional — go/no-go criteria inside |
+| [ArangoDB probes and restic Jobs](arangodb-probes-and-restic-jobs.md) | `_pod-output`, `_arangosh-probe`, `_database-exists`, `_database-has-collections`, `_restic-snapshots-json`, `_restic-ls` → `internal/arangoprobe` + `internal/resticjob` | Implemented — unit, subprocess, and contract gates pass; the k3d integration tests (`just test-arangodb-go-integration`) are not run yet |
 
 Order: phase 1 first — it creates `internal/preflight`, `internal/kube` and
 `internal/registry`, which every other plan builds on.

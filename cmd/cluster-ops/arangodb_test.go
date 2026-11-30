@@ -32,6 +32,7 @@ const (
 	argNamespace        = "--namespace"
 	argDatabase         = "--database"
 	subResticLs         = "restic-ls"
+	dbContent           = "content"
 )
 
 func testSecret(name string, data map[string][]byte) *corev1.Secret {
@@ -132,7 +133,7 @@ func TestArangoDBSubcommandsRegistered(t *testing.T) {
 func TestArangoDBRequiresFlags(t *testing.T) {
 	for _, args := range [][]string{
 		{subDBExists, argNamespace, testArangoNS},
-		{subDBHasCollections, argDatabase, "content"},
+		{subDBHasCollections, argDatabase, dbContent},
 		{"restic-snapshots", argNamespace, testArangoNS},
 		{subResticLs, argNamespace, testArangoNS, "--bucket", "b", "--secret", "s", "--snapshot", "latest"},
 	} {
@@ -146,7 +147,7 @@ func TestArangoDBDbExistsExitCodes(t *testing.T) {
 	defer srv.Close()
 
 	res := runArangodb(t, arangoClientset(), urlOpener(srv.URL), "",
-		subDBExists, argNamespace, testArangoNS, argDatabase, "content")
+		subDBExists, argNamespace, testArangoNS, argDatabase, dbContent)
 	require.Equal(t, 0, res.exitCode(), res.stderr.String())
 	require.Equal(t, "Database 'content' exists on arangodb.\n", res.stdout.String())
 
@@ -156,7 +157,7 @@ func TestArangoDBDbExistsExitCodes(t *testing.T) {
 	require.Equal(t, "Database 'order' does not exist on arangodb.\n", res.stdout.String())
 
 	res = runArangodb(t, fake.NewClientset(), urlOpener(srv.URL), "",
-		subDBExists, argNamespace, testArangoNS, argDatabase, "content")
+		subDBExists, argNamespace, testArangoNS, argDatabase, dbContent)
 	require.Equal(t, 1, res.exitCode(), "missing Secret")
 	require.Contains(t, res.stderr.String(), "Error:")
 }
@@ -169,14 +170,14 @@ func TestArangoDBDbHasCollectionsExitCodes(t *testing.T) {
 	defer empty.Close()
 
 	res := runArangodb(t, arangoClientset(), urlOpener(full.URL), "",
-		subDBHasCollections, argNamespace, testArangoNS, argDatabase, "content")
+		subDBHasCollections, argNamespace, testArangoNS, argDatabase, dbContent)
 	require.Equal(t, 0, res.exitCode(), res.stderr.String())
 	require.Equal(t,
 		"Verified: database 'content' exists on arangodb with 1 non-system collection(s).\n",
 		res.stdout.String())
 
 	res = runArangodb(t, arangoClientset(), urlOpener(empty.URL), "",
-		subDBHasCollections, argNamespace, testArangoNS, argDatabase, "content")
+		subDBHasCollections, argNamespace, testArangoNS, argDatabase, dbContent)
 	require.Equal(t, 4, res.exitCode())
 	require.Contains(t, res.stderr.String(), "no non-system collection")
 }

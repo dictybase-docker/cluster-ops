@@ -10,6 +10,7 @@ import (
 	"slices"
 	"testing"
 
+	A "github.com/IBM/fp-go/v2/array"
 	IOE "github.com/IBM/fp-go/v2/ioeither"
 	"github.com/dictybase-docker/cluster-ops/internal/kube"
 	"github.com/dictybase-docker/cluster-ops/internal/resticjob"
@@ -102,19 +103,44 @@ func exitCases(full, empty, unauthorized string) []exitCase {
 	exists := []string{subDBExists, argNamespace, testArangoNS, argDatabase}
 	has := []string{subDBHasCollections, argNamespace, testArangoNS, argDatabase}
 	return []exitCase{
-		{"present", full, append(exists, "content"), 0},
+		{"present", full, append(exists, dbContent), 0},
 		{"missing", full, append(exists, "order"), 3},
-		{"non-empty", full, append(has, "content"), 0},
-		{"empty", empty, append(has, "content"), 4},
-		{"401 auth failure", unauthorized, append(exists, "content"), 1},
+		{"non-empty", full, append(has, dbContent), 0},
+		{"empty", empty, append(has, dbContent), 4},
+		{"401 auth failure", unauthorized, append(exists, dbContent), 1},
+	}
+}
+
+// justCases run the private recipes, which must pass the binary's exit
+// code through unchanged.
+func justCases(full, empty string) []exitCase {
+	target := []string{argNamespace, testArangoNS, "--server", cmdArangoDB, "--stack", "dcr-kube1", argDatabase}
+	return []exitCase{
+		{"just present", full, A.ArrayConcatAll([]string{"_database-exists"}, target, []string{dbContent}), 0},
+		{"just missing", full, A.ArrayConcatAll([]string{"_database-exists"}, target, []string{"order"}), 3},
+		{"just empty", empty, A.ArrayConcatAll([]string{"_database-has-collections"}, target, []string{dbContent}), 4},
 	}
 }
 
 func TestArangoDBBinaryExitCodes(t *testing.T) {
 	bin := helperBinary(t)
-	for _, tc := range exitCases(arangoServers(t)) {
+	full, empty, unauthorized := arangoServers(t)
+	for _, tc := range exitCases(full, empty, unauthorized) {
 		cmd := exec.Command(bin, append([]string{cmdArangoDB}, tc.args...)...)
 		cmd.Env = append(os.Environ(), "TEST_ARANGO_URL="+tc.url)
+		out, err := cmd.CombinedOutput()
+		require.Equal(t, tc.want, exitCodeOf(err), "%s: %s", tc.name, out)
+	}
+
+	justBin, err := exec.LookPath("just")
+	if err != nil {
+		t.Skip("just is not installed")
+	}
+	for _, tc := range justCases(full, empty) {
+		cmd := exec.Command(justBin, append([]string{cmdArangoDB}, tc.args...)...)
+		cmd.Dir = filepath.Join("..", "..")
+		cmd.Env = append(os.Environ(),
+			"TEST_ARANGO_URL="+tc.url, "CLUSTER_OPS_BIN="+bin, "PULUMI_STACK=dcr-kube1")
 		out, err := cmd.CombinedOutput()
 		require.Equal(t, tc.want, exitCodeOf(err), "%s: %s", tc.name, out)
 	}

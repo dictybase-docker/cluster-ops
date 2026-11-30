@@ -4,7 +4,8 @@
 # --database, and the read-only probe helpers they share (_restic-ls,
 # _database-exists, _preflight-database-restore).
 #
-# Everything cloud-facing is mocked (kubectl, pulumi) and every nested
+# Everything cloud-facing is mocked (kubectl, pulumi, and the compiled
+# cluster-ops binary through CLUSTER_OPS_BIN) and every nested
 # `just arangodb ...` call is intercepted, so this runs in `just check`
 # without credentials, a cluster, or Docker. It asserts the two things a
 # destructive composite cannot get wrong: read-only preflights run before the
@@ -70,7 +71,7 @@ case "${2:-}" in
     _require-stack)
         printf '%s\n' dcr-kube1
         ;;
-    _restic-ls|_database-exists|_arangosh-probe|_database-has-collections|_reset-single-database-config|_pod-output)
+    _restic-ls|_database-exists|_database-has-collections|_reset-single-database-config|_cluster-ops)
         exec env MOCK_INNER=1 "$REAL_JUST" "$@"
         ;;
     _restic-snapshots-json)
@@ -86,11 +87,69 @@ esac
 MOCK_JUST
 chmod +x "$MOCK_BIN/just"
 
+# The probes run inside the compiled cluster-ops binary; the recipes reach it
+# through CLUSTER_OPS_BIN. The shim answers with the binary's exact stdout,
+# stderr, and exit codes (0, 1, 3, 4).
+cat > "$MOCK_BIN/cluster-ops" <<'MOCK_CLUSTER_OPS'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'cluster-ops %s\n' "$*" >> "$MOCK_CALLS"
+
+flag() {
+    local name="$1"
+    shift
+    while [[ $# -gt 0 ]]; do
+        if [[ "$1" == "--$name" ]]; then
+            printf '%s\n' "$2"
+            return
+        fi
+        shift
+    done
+}
+
+[[ "${1:-}" == "arangodb" ]] || { echo "unexpected cluster-ops call: $*" >&2; exit 1; }
+DB=$(flag database "$@")
+SERVER=$(flag server "$@")
+case "${2:-}" in
+    restic-ls)
+        TARGET=$(flag path "$@")
+        if [[ "${MOCK_SNAPSHOT_HAS_PATH:-yes}" == "yes" ]]; then
+            printf '%s\n%s/ENCRYPTION\n' "$TARGET" "$TARGET"
+            exit 0
+        fi
+        echo "Error: snapshot '$(flag snapshot "$@")' in gs://$(flag bucket "$@") contains no '$TARGET'." >&2
+        exit 1
+        ;;
+    restic-snapshots)
+        printf '%s\n' '[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","time":"2026-09-25T10:00:00Z"}]'
+        ;;
+    db-exists)
+        if [[ "${MOCK_DATABASE_STATE:-absent}" == "present" ]]; then
+            echo "Database '$DB' exists on $SERVER."
+            exit 0
+        fi
+        echo "Database '$DB' does not exist on $SERVER."
+        exit 3
+        ;;
+    db-has-collections)
+        if [[ "${MOCK_DATABASE_EMPTY:-no}" == "yes" ]]; then
+            echo "Error: database has no non-system collection (database \"$DB\") on $SERVER" >&2
+            exit 4
+        fi
+        echo "Verified: database '$DB' exists on $SERVER with 12 non-system collection(s)."
+        ;;
+    *)
+        echo "unexpected cluster-ops call: $*" >&2
+        exit 1
+        ;;
+esac
+MOCK_CLUSTER_OPS
+chmod +x "$MOCK_BIN/cluster-ops"
+
 cat > "$MOCK_BIN/kubectl" <<'MOCK_KUBECTL'
 #!/usr/bin/env bash
 set -euo pipefail
 printf 'kubectl %s\n' "$*" >> "$MOCK_CALLS"
-args=" $* "
 
 case "${1:-}" in
     get)
@@ -99,57 +158,11 @@ case "${1:-}" in
             svc) printf 'arangodb\n' ;;
             jobs) printf '{"items":[]}\n' ;;
             namespace) exit 0 ;;
-            pod)
-                # _pod-output polls the phase, then reads the exit code.
-                case "$args" in
-                    *status.phase*) printf 'Succeeded' ;;
-                    *exitCode*) printf '0' ;;
-                    *) echo "unexpected kubectl get pod: $*" >&2; exit 1 ;;
-                esac
-                ;;
             *) echo "unexpected kubectl get: $*" >&2; exit 1 ;;
         esac
         ;;
-    logs)
-        cat "$(dirname "$MOCK_CALLS")/pod-${2}.out"
-        ;;
     delete)
         exit 0
-        ;;
-    run)
-        # _pod-output starts the pod detached; the canned output is replayed
-        # later by `kubectl logs <pod>`.
-        out="$(dirname "$MOCK_CALLS")/pod-${2}.out"
-        exec >"$out"
-        case "$args" in
-            *restic-ls-*)
-                if [[ "${MOCK_SNAPSHOT_HAS_PATH:-yes}" == "yes" ]]; then
-                    printf 'snapshot a1b2c3 of [/arangodump] at 2026-09-25T10:00:00Z:\n'
-                    printf '/arangodump/mydb\n/arangodump/mydb/ENCRYPTION\n'
-                else
-                    printf 'snapshot a1b2c3 of [/arangodump] at 2026-09-25T10:00:00Z:\n'
-                    printf '/arangodump/other\n'
-                fi
-                ;;
-            *DATABASE_EMPTY*)
-                if [[ "${MOCK_DATABASE_EMPTY:-no}" == "yes" ]]; then
-                    printf 'DATABASE_EMPTY\n'
-                else
-                    printf 'DATABASE_OK 12\n'
-                fi
-                ;;
-            *DATABASE_MISSING*)
-                if [[ "${MOCK_DATABASE_STATE:-absent}" == "present" ]]; then
-                    printf 'DATABASE_PRESENT\n'
-                else
-                    printf 'DATABASE_MISSING\n'
-                fi
-                ;;
-            *)
-                echo "unexpected kubectl run: $*" >&2
-                exit 1
-                ;;
-        esac
         ;;
     *)
         echo "unexpected kubectl call: $*" >&2
@@ -196,6 +209,7 @@ MOCK_YQ
 chmod +x "$MOCK_BIN/yq"
 
 export PATH="$MOCK_BIN:$PATH"
+export CLUSTER_OPS_BIN="$MOCK_BIN/cluster-ops"
 export PULUMI_GCP_CREDENTIALS="$tmp/credentials.json"
 : > "$PULUMI_GCP_CREDENTIALS"
 export PULUMI_STACK=dcr-kube1
@@ -347,14 +361,26 @@ set -e
 [[ "$rc" -ne 0 ]] || fail "restore-database accepted a stack with noLock left on"
 grep -q 'cross-project bootstrap overlay' <<<"$out" || fail "noLock overlay not explained: $out"
 
-echo "=== 11. one-shot probe pods never attach, and are always deleted ==="
-! grep -nE 'kubectl run [^#]*(--rm|[[:space:]]-i([[:space:]]|$)|--attach|--stdin)' \
-    "$repo_root/just_modules/arangodb.justfile" \
-    || fail "a kubectl run attaches (-i/--rm): short-lived pods race the attach and lose output"
+echo "=== 11. probes run in the compiled binary, never in a kubectl run pod ==="
+! grep -rn 'kubectl run' "$repo_root/just_modules/" \
+    || fail "a recipe still starts a probe pod with kubectl run; use cluster-ops arangodb"
+! grep -nE '^_(pod-output|arangosh-probe)' "$repo_root/just_modules/arangodb.justfile" \
+    || fail "_pod-output and _arangosh-probe must be gone"
 : > "$MOCK_CALLS"
 MOCK_INNER=1 "$just_bin" arangodb _database-has-collections --namespace dev --server arangodb \
     --database mydb --stack dcr-kube1 >/dev/null
-grep -q '^kubectl logs arangosh-probe-' "$MOCK_CALLS" || fail "probe output must come from kubectl logs"
-grep -q '^kubectl delete pod arangosh-probe-' "$MOCK_CALLS" || fail "probe pod is not deleted on exit"
+grep -q '^cluster-ops arangodb db-has-collections --namespace dev --server arangodb --database mydb$' "$MOCK_CALLS" \
+    || fail "_database-has-collections must call cluster-ops arangodb db-has-collections"
+set +e
+MOCK_DATABASE_EMPTY=yes MOCK_INNER=1 "$just_bin" arangodb _database-has-collections --namespace dev \
+    --server arangodb --database mydb --stack dcr-kube1 >/dev/null 2>&1
+rc=$?
+set -e
+[[ "$rc" -eq 4 ]] || fail "an empty database must exit 4 through just, got $rc"
+: > "$MOCK_CALLS"
+MOCK_INNER=1 "$just_bin" arangodb _restic-snapshots-json --namespace dev \
+    --bucket restic-arangodb-backup-prod --secret dictycr >/dev/null
+grep -q '^cluster-ops arangodb restic-snapshots --namespace dev --bucket restic-arangodb-backup-prod --secret dictycr --image restic/restic:0.17.0$' "$MOCK_CALLS" \
+    || fail "_restic-snapshots-json must call cluster-ops arangodb restic-snapshots"
 
 echo "ArangoDB single-database restore contract tests PASSED"

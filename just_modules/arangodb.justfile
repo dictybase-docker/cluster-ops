@@ -1648,120 +1648,31 @@ mcp-configure-pi:
     trap - EXIT
     echo "Added server 'arangodb' to $CONFIG. Check it with: pi mcp list"
 
-# Internal: run a one-shot pod and print its logs; exit with the container's
-# exit code. Never attach (kubectl run -i): a short-lived container either
-# exits before the attach (CONTAINER_EXITED) or prints before it, and the
-# output is lost. Start detached, wait for a terminal phase, read the logs,
-# and delete the pod on every exit path.
-# Usage: just arangodb _pod-output --namespace <ns> --pod <name> --image <ref> --overrides <json> [--timeout <s>]
-[arg("namespace", long="namespace", short="n", help="Namespace to run the pod in")]
-[arg("pod", long="pod", short="p", help="Pod name (unique per call)")]
-[arg("image", long="image", short="m", help="Container image")]
-[arg("overrides", long="overrides", short="o", help="kubectl run --overrides JSON")]
-[arg("timeout", long="timeout", short="t", help="Seconds to wait for the pod to finish (default 300)")]
+# Internal: run the compiled cluster-ops binary with the given arguments and
+# keep its exit code. CLUSTER_OPS_BIN overrides the binary (tests point it at
+# a shim); otherwise ./bin/cluster-ops is rebuilt first. The binary runs
+# directly, never through `go run`, which turns exit codes 3 and 4 into 1.
+# Usage: just arangodb _cluster-ops <cluster-ops arguments>
 [group('arangodb')]
 [private]
 [no-cd]
-_pod-output namespace pod image overrides timeout="300":
+[no-exit-message]
+[positional-arguments]
+_cluster-ops *args:
     #!/usr/bin/env bash
     set -euo pipefail
-
-    NS={{ quote(namespace) }}
-    POD={{ quote(pod) }}
-    TIMEOUT={{ quote(timeout) }}
-    if [[ -z "$NS" || -z "$POD" || ! "$TIMEOUT" =~ ^[0-9]+$ ]]; then
-        echo "Error: --namespace and --pod must be non-empty and --timeout a number." >&2
-        exit 1
+    if [[ -z "${CLUSTER_OPS_BIN:-}" ]]; then
+        (cd "{{ justfile_directory() }}" && go build -o ./bin/cluster-ops ./cmd/cluster-ops)
+        CLUSTER_OPS_BIN="{{ justfile_directory() }}/bin/cluster-ops"
     fi
-
-    trap 'kubectl delete pod "$POD" -n "$NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true' EXIT
-    kubectl run "$POD" --restart=Never -n "$NS" \
-        --image {{ quote(image) }} --overrides={{ quote(overrides) }} >/dev/null
-
-    PHASE=""
-    DEADLINE=$((SECONDS + TIMEOUT))
-    while (( SECONDS < DEADLINE )); do
-        PHASE=$(kubectl get pod "$POD" -n "$NS" -o jsonpath='{.status.phase}' 2>/dev/null || true)
-        [[ "$PHASE" == "Succeeded" || "$PHASE" == "Failed" ]] && break
-        sleep 2
-    done
-    if [[ "$PHASE" != "Succeeded" && "$PHASE" != "Failed" ]]; then
-        echo "Error: pod '$POD' in '$NS' did not finish within ${TIMEOUT}s (phase '${PHASE:-unknown}')." >&2
-        kubectl describe pod "$POD" -n "$NS" 2>/dev/null | tail -n 15 >&2 || true
-        exit 1
-    fi
-
-    kubectl logs "$POD" -n "$NS"
-    RC=$(kubectl get pod "$POD" -n "$NS" \
-        -o jsonpath='{.status.containerStatuses[0].state.terminated.exitCode}' 2>/dev/null || true)
-    exit "${RC:-1}"
-
-# Internal: run one arangosh expression against the coordinator in a
-# short-lived pod and print its stdout. Root credentials come from Secret
-# `arangodb-pass` (same wiring as reset-root-password), and the image tag is
-# derived from the destination cluster's stack config so the probe always
-# speaks this cluster's ArangoDB version. Callers interpret the printed
-# DATABASE_* sentinel; this recipe only guarantees the probe itself ran.
-# Usage: just arangodb _arangosh-probe --namespace <ns> --server <svc> --connect-database <db> --stack <name> --javascript <expr>
-[arg("namespace", long="namespace", short="n", help="Namespace holding ArangoDB and Secret arangodb-pass")]
-[arg("server", long="server", short="v", help="Coordinator Service name")]
-[arg("connect_database", long="connect-database", short="d", help="Database to log into (usually _system)")]
-[arg("stack", long="stack", short="s", help="Pulumi stack name (defaults to PULUMI_STACK; no dev fallback)")]
-[arg("javascript", long="javascript", short="j", help="arangosh --javascript.execute-string expression")]
-[group('arangodb')]
-[private]
-[no-cd]
-_arangosh-probe namespace server connect_database stack javascript:
-    #!/usr/bin/env bash
-    set -euo pipefail
-
-    NS={{ quote(namespace) }}
-    SERVER={{ quote(server) }}
-    CONNECT_DB={{ quote(connect_database) }}
-    JAVASCRIPT={{ quote(javascript) }}
-    STACK=$(just arangodb _require-stack --stack {{ quote(stack) }})
-
-    if [[ ! "$CONNECT_DB" =~ ^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$ ]]; then
-        echo "Error: connect database '$CONNECT_DB' is not a valid ArangoDB database name." >&2
-        exit 1
-    fi
-
-    CLUSTER_CONFIG="arangodb-cluster/Pulumi.${STACK}.yaml"
-    if [[ ! -f "$CLUSTER_CONFIG" ]]; then
-        echo "Error: $CLUSTER_CONFIG is missing; cannot resolve the destination ArangoDB version." >&2
-        exit 1
-    fi
-    ARANGO_VERSION=$(yq -r '.config."arangodb-cluster:properties".version' "$CLUSTER_CONFIG")
-    if [[ -z "$ARANGO_VERSION" || "$ARANGO_VERSION" == "null" ]]; then
-        echo "Error: arangodb-cluster:properties.version is not set in $CLUSTER_CONFIG." >&2
-        exit 1
-    fi
-
-    kubectl get secret arangodb-pass -n "$NS" -o json | jq -e '.data.password' >/dev/null
-
-    POD="arangosh-probe-$(date -u +%s)-$$"
-    # $(ARANGO_PASSWORD) is expanded by Kubernetes from the pod's own env,
-    # exactly as verify-app-credentials does it.
-    OVERRIDES=$(jq -nc \
-        --arg name "$POD" --arg image "arangodb:${ARANGO_VERSION}" \
-        --arg endpoint "http+tcp://${SERVER}:8529" --arg db "$CONNECT_DB" \
-        --arg js "$JAVASCRIPT" \
-        '{spec:{containers:[{name:$name,image:$image,command:["arangosh"],
-          args:["--server.endpoint",$endpoint,
-                "--server.username","root",
-                "--server.password","$(ARANGO_PASSWORD)",
-                "--server.database",$db,
-                "--javascript.execute-string",$js],
-          env:[{name:"ARANGO_PASSWORD",valueFrom:{secretKeyRef:{name:"arangodb-pass",key:"password"}}}]}],
-          restartPolicy:"Never"}}')
-
-    just arangodb _pod-output --namespace "$NS" --pod "$POD" \
-        --image "arangodb:${ARANGO_VERSION}" --overrides "$OVERRIDES"
+    exec "$CLUSTER_OPS_BIN" "$@"
 
 # Internal: does one database exist on the target coordinator? The exit status
 # is the contract callers rely on: 0 = exists, 3 = definitively absent,
 # anything else = the probe itself failed (callers must abort rather than
-# treat an unreachable cluster as "absent").
+# treat an unreachable cluster as "absent"). The probe reads the root
+# password from Secret arangodb-pass and asks the coordinator HTTP API over
+# a short-lived port-forward: no pod, no arangodb-cluster stack file.
 # Usage: just arangodb _database-exists --namespace <ns> --server <svc> --database <db> --stack <name>
 [arg("namespace", long="namespace", short="n", help="Namespace holding ArangoDB and Secret arangodb-pass")]
 [arg("server", long="server", short="v", help="Coordinator Service name")]
@@ -1770,40 +1681,13 @@ _arangosh-probe namespace server connect_database stack javascript:
 [group('arangodb')]
 [private]
 [no-cd]
+[no-exit-message]
 _database-exists namespace server database stack:
     #!/usr/bin/env bash
     set -euo pipefail
-
-    NS={{ quote(namespace) }}
-    SERVER={{ quote(server) }}
-    DB={{ quote(database) }}
-
-    if [[ ! "$DB" =~ ^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$ ]]; then
-        echo "Error: database '$DB' is not a valid ArangoDB database name." >&2
-        exit 1
-    fi
-
-    JS="const dbs = db._databases(); print(dbs.indexOf(\"${DB}\") === -1 ? \"DATABASE_MISSING\" : \"DATABASE_PRESENT\");"
-    probe_rc=0
-    OUT=$(just arangodb _arangosh-probe \
-        --namespace "$NS" --server "$SERVER" \
-        --connect-database _system --stack {{ quote(stack) }} \
-        --javascript "$JS") || probe_rc=$?
-    if [[ "$probe_rc" -ne 0 ]]; then
-        echo "Error: arangosh probe failed (exit $probe_rc) while checking whether '$DB' exists on '$SERVER'." >&2
-        exit 1
-    fi
-    if grep -q "DATABASE_PRESENT" <<<"$OUT"; then
-        echo "Database '$DB' exists on $SERVER."
-        exit 0
-    fi
-    if grep -q "DATABASE_MISSING" <<<"$OUT"; then
-        echo "Database '$DB' does not exist on $SERVER."
-        exit 3
-    fi
-    echo "Error: arangosh probe did not report database presence. Raw output:" >&2
-    printf '%s\n' "$OUT" >&2
-    exit 1
+    just arangodb _require-stack --stack {{ quote(stack) }} >/dev/null
+    exec just arangodb _cluster-ops arangodb db-exists \
+        --namespace {{ quote(namespace) }} --server {{ quote(server) }} --database {{ quote(database) }}
 
 # Internal: post-restore assertion that one database exists and holds at
 # least one non-system collection, so a restore that produced an empty
@@ -1818,40 +1702,13 @@ _database-exists namespace server database stack:
 [group('arangodb')]
 [private]
 [no-cd]
+[no-exit-message]
 _database-has-collections namespace server database stack:
     #!/usr/bin/env bash
     set -euo pipefail
-
-    NS={{ quote(namespace) }}
-    SERVER={{ quote(server) }}
-    DB={{ quote(database) }}
-
-    if [[ ! "$DB" =~ ^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$ ]]; then
-        echo "Error: database '$DB' is not a valid ArangoDB database name." >&2
-        exit 1
-    fi
-
-    JS="const cols = db._collections().filter(function (c) { return c.name().charAt(0) !== \"_\"; }); print(cols.length === 0 ? \"DATABASE_EMPTY\" : \"DATABASE_OK \" + cols.length);"
-    probe_rc=0
-    OUT=$(just arangodb _arangosh-probe \
-        --namespace "$NS" --server "$SERVER" \
-        --connect-database "$DB" --stack {{ quote(stack) }} \
-        --javascript "$JS") || probe_rc=$?
-    if [[ "$probe_rc" -ne 0 ]]; then
-        echo "Error: could not open database '$DB' on '$SERVER' (arangosh exit $probe_rc) — the restore may not have created it." >&2
-        exit 1
-    fi
-    if grep -q "DATABASE_EMPTY" <<<"$OUT"; then
-        echo "Error: database '$DB' exists but has no non-system collection — the restore brought no data." >&2
-        exit 4
-    fi
-    COUNT=$(grep -o "DATABASE_OK [0-9]*" <<<"$OUT" | awk 'NR==1 {print $2}' || true)
-    if [[ -z "$COUNT" ]]; then
-        echo "Error: arangosh probe did not report a collection count. Raw output:" >&2
-        printf '%s\n' "$OUT" >&2
-        exit 1
-    fi
-    echo "Verified: database '$DB' exists on $SERVER with $COUNT non-system collection(s)."
+    just arangodb _require-stack --stack {{ quote(stack) }} >/dev/null
+    exec just arangodb _cluster-ops arangodb db-has-collections \
+        --namespace {{ quote(namespace) }} --server {{ quote(server) }} --database {{ quote(database) }}
 
 # Reset the ArangoDB root password to the value in the destination cluster's
 # 'arangodb-pass' secret. Required after a cross-project bootstrap restores
@@ -3239,7 +3096,7 @@ import-database namespace bucket database snapshot="" overwrite="no" secret="dic
     echo "  users/grants are NOT restored (they live in _system) — run 'just arangodb finalize-bootstrap --app-user <user> --app-password <password>' to rotate root and the app password, then verify."
     echo "  the arangodb-restore stack is reset to its DR defaults on exit (bucket, secrets, noLock, database, overwrite)."
 
-# Internal: run `restic snapshots --json` against <bucket> as a throwaway pod
+# Internal: run `restic snapshots --json` against <bucket> as a short-lived Job
 # in <namespace>, using resticPass/gcsProject/gcsCredentials from <secret>.
 # Emits ONLY the restic JSON array on stdout. Used by list-snapshots-in-cluster
 # and bootstrap-from-snapshot (--snapshot inference).
@@ -3256,38 +3113,12 @@ import-database namespace bucket database snapshot="" overwrite="no" secret="dic
 _restic-snapshots-json namespace bucket secret image="restic/restic:0.17.0":
     #!/usr/bin/env bash
     set -euo pipefail
-
-    NS="{{ namespace }}"
-    BUCKET="{{ bucket }}"
-    SECRET="{{ secret }}"
-    IMAGE="{{ image }}"
-    POD="restic-json-$(date -u +%s)"
-
-    # restic's GCS backend needs GOOGLE_APPLICATION_CREDENTIALS to be a file
-    # path, so the key is mounted from the secret rather than passed inline.
-    RESTIC_ARGS=("-r" "gs:${BUCKET}:/" "--no-lock" "snapshots" "--json")
-    ARGS_JSON=$(printf '%s\n' "${RESTIC_ARGS[@]}" | jq -R . | jq -sc .)
-    OVERRIDES=$(jq -nc \
-        --arg name "$POD" --arg image "$IMAGE" --arg secret "$SECRET" \
-        --argjson args_array "$ARGS_JSON" \
-        '{spec:{containers:[{name:$name,image:$image,args:$args_array,
-          env:[{name:"RESTIC_PASSWORD",valueFrom:{secretKeyRef:{name:$secret,key:"resticPass"}}},
-               {name:"GOOGLE_PROJECT_ID",valueFrom:{secretKeyRef:{name:$secret,key:"gcsProject"}}},
-               {name:"GOOGLE_APPLICATION_CREDENTIALS",value:"/var/secret/gcs-credentials"}],
-          volumeMounts:[{name:"gcs-credentials",mountPath:"/var/secret",readOnly:true}]}],
-          volumes:[{name:"gcs-credentials",secret:{secretName:$secret,items:[{key:"gcsCredentials",path:"gcs-credentials"}]}}]}}')
-
-    RAW=$(just arangodb _pod-output --namespace "$NS" --pod "$POD" \
-        --image "$IMAGE" --overrides "$OVERRIDES")
-
-    # kubectl mixes banner/trailer lines ("pod ... deleted") into stdout; keep
-    # only the restic --json array block.
-    RAW=$(printf '%s\n' "$RAW" | awk '/^\[/{f=1} f{print} f&&/\]$/{exit}')
-    if [[ -z "$RAW" ]]; then
-        echo "Error: no snapshot JSON returned — check the Secret and bucket." >&2
-        exit 1
-    fi
-    printf '%s\n' "$RAW"
+    # The binary runs restic as a batch/v1 Job (backoffLimit 0, a deadline,
+    # and a TTL), mounts the GCS key from the Secret, and prints only the
+    # validated JSON array.
+    exec just arangodb _cluster-ops arangodb restic-snapshots \
+        --namespace {{ quote(namespace) }} --bucket {{ quote(bucket) }} \
+        --secret {{ quote(secret) }} --image {{ quote(image) }}
 
 # Internal: assert that a restic snapshot contains a path, printing the
 # matching entries. This is how a single-database restore proves
@@ -3310,48 +3141,13 @@ _restic-snapshots-json namespace bucket secret image="restic/restic:0.17.0":
 _restic-ls namespace bucket secret snapshot path image="restic/restic:0.17.0":
     #!/usr/bin/env bash
     set -euo pipefail
-
-    NS={{ quote(namespace) }}
-    BUCKET={{ quote(bucket) }}
-    SECRET={{ quote(secret) }}
-    SNAPSHOT={{ quote(snapshot) }}
-    PATH_IN_SNAPSHOT={{ quote(path) }}
-    IMAGE={{ quote(image) }}
-    POD="restic-ls-$(date -u +%s)"
-
-    if [[ ! "$PATH_IN_SNAPSHOT" =~ ^/[a-zA-Z0-9_/-]+$ ]]; then
-        echo "Error: path '$PATH_IN_SNAPSHOT' must be absolute and hold only letters, digits, underscore, hyphen and slash." >&2
-        exit 1
-    fi
-
-    # restic's GCS backend needs GOOGLE_APPLICATION_CREDENTIALS to be a file
-    # path, so the key is mounted from the secret rather than passed inline.
-    RESTIC_ARGS=("-r" "gs:${BUCKET}:/" "--no-lock" "ls" "$SNAPSHOT" "$PATH_IN_SNAPSHOT")
-    ARGS_JSON=$(printf '%s\n' "${RESTIC_ARGS[@]}" | jq -R . | jq -sc .)
-    OVERRIDES=$(jq -nc \
-        --arg name "$POD" --arg image "$IMAGE" --arg secret "$SECRET" \
-        --argjson args_array "$ARGS_JSON" \
-        '{spec:{containers:[{name:$name,image:$image,args:$args_array,
-          env:[{name:"RESTIC_PASSWORD",valueFrom:{secretKeyRef:{name:$secret,key:"resticPass"}}},
-               {name:"GOOGLE_PROJECT_ID",valueFrom:{secretKeyRef:{name:$secret,key:"gcsProject"}}},
-               {name:"GOOGLE_APPLICATION_CREDENTIALS",value:"/var/secret/gcs-credentials"}],
-          volumeMounts:[{name:"gcs-credentials",mountPath:"/var/secret",readOnly:true}]}],
-          volumes:[{name:"gcs-credentials",secret:{secretName:$secret,items:[{key:"gcsCredentials",path:"gcs-credentials"}]}}]}}')
-
-    RAW=$(just arangodb _pod-output --namespace "$NS" --pod "$POD" \
-        --image "$IMAGE" --overrides "$OVERRIDES")
-
-    # restic ls prints a "snapshot <id> of [...]" header first and kubectl
-    # mixes banner/trailer lines into stdout; keeping only lines that start
-    # with the requested path leaves exactly the snapshot's own entries.
-    MATCHES=$(printf '%s\n' "$RAW" | grep -E -- "^${PATH_IN_SNAPSHOT}(/|\$)" || true)
-    if [[ -z "$MATCHES" ]]; then
-        echo "Error: snapshot '$SNAPSHOT' in gs://$BUCKET contains no '$PATH_IN_SNAPSHOT'." >&2
-        echo "       Check the database name spelling, and pick a snapshot that holds it:" >&2
-        echo "       just arangodb list-snapshots-in-cluster --namespace $NS --bucket $BUCKET --secret $SECRET" >&2
-        exit 1
-    fi
-    printf '%s\n' "$MATCHES"
+    # The binary validates the path, runs `restic ls --json` as a batch/v1
+    # Job, and prints the entries at or below the path. restic exits 0 on a
+    # missing path, so zero entries is an error with a remedy.
+    exec just arangodb _cluster-ops arangodb restic-ls \
+        --namespace {{ quote(namespace) }} --bucket {{ quote(bucket) }} \
+        --secret {{ quote(secret) }} --snapshot {{ quote(snapshot) }} \
+        --path {{ quote(path) }} --image {{ quote(image) }}
 
 # List restic snapshots from inside the cluster, using the same `dictycr`
 # secret wiring the restore Job uses. No local restic, no kops state store.

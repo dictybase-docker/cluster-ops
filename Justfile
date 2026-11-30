@@ -360,6 +360,18 @@ test-arangodb-single-db-restore:
     set -euo pipefail
     "{{ justfile_directory() }}/scripts/test-arangodb-single-db-restore.sh"
 
+# Run the real-cluster integration tests for internal/arangoprobe and
+# internal/resticjob. Not part of `just check`: it needs an active k3d cluster
+# with python:3.12-alpine, busybox:1.36, and restic/restic:0.17.0 imported.
+# Usage: just test-arangodb-go-integration
+[group('dev-tools')]
+[no-cd]
+test-arangodb-go-integration:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{ justfile_directory() }}"
+    go test -v -race -tags=integration -timeout=4m ./internal/arangoprobe/... ./internal/resticjob/...
+
 # Run every mechanical gate: recipe lint, docs lint, contract tests, go build.
 # One gate for humans and agents; CI runs the same command.
 # No cloud credentials, Docker daemon, or asdf needed.
