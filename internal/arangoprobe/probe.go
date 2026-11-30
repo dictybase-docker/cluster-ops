@@ -4,13 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"regexp"
 	"time"
 
+	A "github.com/IBM/fp-go/v2/array"
 	E "github.com/IBM/fp-go/v2/either"
 	F "github.com/IBM/fp-go/v2/function"
 	IO "github.com/IBM/fp-go/v2/io"
 	IOE "github.com/IBM/fp-go/v2/ioeither"
+	J "github.com/IBM/fp-go/v2/json"
+	N "github.com/IBM/fp-go/v2/number"
+	L "github.com/IBM/fp-go/v2/optics/lens"
 	O "github.com/IBM/fp-go/v2/option"
 	P "github.com/IBM/fp-go/v2/predicate"
 	R "github.com/IBM/fp-go/v2/record"
@@ -187,4 +193,350 @@ func dialFailure(err error, timerStopped bool, dialTimeout time.Duration) error 
 		return err
 	}
 	return fmt.Errorf("port-forward not ready within %s: %w", dialTimeout, err)
+}
+
+// request is one authorized GET against the coordinator, carried through the
+// pipeline as state.
+type request struct {
+	ctx      context.Context
+	cfg      Config
+	path     string
+	password string
+}
+
+// reply is the raw HTTP outcome, read with a one-byte-over cap.
+type reply struct {
+	status int
+	body   []byte
+}
+
+// databaseList is GET /_db/_system/_api/database. Pointer fields make a
+// missing key fail instead of decoding to a zero value.
+type databaseList struct {
+	Error  *bool     `json:"error"`
+	Result *[]string `json:"result"`
+}
+
+type collectionEntry struct {
+	Name     string `json:"name"`
+	IsSystem *bool  `json:"isSystem"`
+}
+
+// collectionList is GET /_db/<db>/_api/collection.
+type collectionList struct {
+	Error  *bool              `json:"error"`
+	Result *[]collectionEntry `json:"result"`
+}
+
+const systemDatabase = "_system"
+
+var (
+	reqPasswordLens = L.MakeLens(
+		func(r request) string { return r.password },
+		func(r request, v string) request { r.password = v; return r },
+	)
+	reqCtxLens = L.MakeLens(
+		func(r request) context.Context { return r.ctx },
+		func(r request, v context.Context) request { r.ctx = v; return r },
+	)
+	reqCfgLens = L.MakeLens(
+		func(r request) Config { return r.cfg },
+		func(r request, v Config) request { r.cfg = v; return r },
+	)
+	reqPathLens = L.MakeLens(
+		func(r request) string { return r.path },
+		func(r request, v string) request { r.path = v; return r },
+	)
+	replyStatusLens = L.MakeLens(
+		func(r reply) int { return r.status },
+		func(r reply, v int) reply { r.status = v; return r },
+	)
+	replyBodyLens = L.MakeLens(
+		func(r reply) []byte { return r.body },
+		func(r reply, v []byte) reply { r.body = v; return r },
+	)
+
+	errMalformed = errors.New("the reply is not the expected ArangoDB JSON document")
+	errNoSystem  = errors.New("the database list does not hold _system, so the reply is not from ArangoDB")
+
+	isFalse = P.Not(F.Identity[bool])
+
+	withinBodyCap = F.Flow3(replyBodyLens.Get, A.Size[byte], N.LessThan(MaxHTTPBodyBytes+1))
+	isStatusOK    = F.Flow2(replyStatusLens.Get, F.Pipe1(http.StatusOK, P.IsStrictEqual[int]()))
+	isSystemName  = F.Pipe1(systemDatabase, P.IsStrictEqual[string]())
+
+	// isUserCollection keeps collections that are neither flagged isSystem
+	// nor named with the "_" system prefix.
+	isUserCollection = F.Pipe1(
+		P.Not(F.Flow2(collectionName, S.HasPrefix("_"))),
+		P.And(F.Flow3(collectionIsSystem, O.FromNillable2[bool], O.Fold(F.Constant(true), isFalse))),
+	)
+)
+
+func collectionName(c collectionEntry) string { return c.Name }
+
+func collectionIsSystem(c collectionEntry) *bool { return c.IsSystem }
+
+func databaseListError(l databaseList) *bool { return l.Error }
+
+func databaseListResult(l databaseList) *[]string { return l.Result }
+
+func collectionListError(l collectionList) *bool { return l.Error }
+
+func collectionListResult(l collectionList) *[]collectionEntry { return l.Result }
+
+// reportsNoError is true only for an explicit "error": false.
+func reportsNoError(flag *bool) bool {
+	return F.Pipe2(flag, O.FromNillable2[bool], O.Fold(F.Constant(false), isFalse))
+}
+
+func httpTimeout(cfg Config) time.Duration {
+	return F.Pipe3(
+		cfg,
+		ConfigHTTPTimeoutLens.Get,
+		O.FromPredicate(P.IsNonZero[time.Duration]()),
+		O.GetOrElse(F.Constant(DefaultHTTPTimeout)),
+	)
+}
+
+func validateConfig(cfg Config) E.Either[error, Config] {
+	return F.Pipe3(
+		cfg,
+		ConfigDatabaseLens.Get,
+		ValidateDBName,
+		E.Map[error](F.Constant1[string](cfg)),
+	)
+}
+
+func newRequest(ctx context.Context, path string, cfg Config) request {
+	return F.Pipe3(
+		request{},
+		reqCtxLens.Set(ctx),
+		reqCfgLens.Set(cfg),
+		reqPathLens.Set(path),
+	)
+}
+
+func databaseListRequest(ctx context.Context, cfg Config) request {
+	return newRequest(ctx, "/_db/_system/_api/database", cfg)
+}
+
+func collectionListRequest(ctx context.Context, cfg Config) request {
+	return newRequest(
+		ctx,
+		fmt.Sprintf("/_db/%s/_api/collection?excludeSystem=true", ConfigDatabaseLens.Get(cfg)),
+		cfg,
+	)
+}
+
+func readRequestPassword(req request) IOE.IOEither[error, string] {
+	return ReadRootPassword(reqCtxLens.Get(req), reqCfgLens.Get(req))
+}
+
+// asTunnelError keeps a classified error and classifies any other opener
+// failure as KindTunnel.
+func asTunnelError(cfg Config, err error) error {
+	return F.Pipe2(
+		err,
+		asProbeError,
+		O.Fold(
+			F.Constant[error](NewProbeError(KindTunnel, cfg, err)),
+			F.Constant1[*ProbeError](err),
+		),
+	)
+}
+
+func openTunnel(req request) IOE.IOEither[error, TunnelEndpoint] {
+	cfg := reqCfgLens.Get(req)
+	return F.Pipe1(
+		ConfigOpenerLens.Get(cfg)(
+			reqCtxLens.Get(req), ConfigClientsLens.Get(cfg),
+			ConfigNamespaceLens.Get(cfg), ConfigServiceLens.Get(cfg), ArangoPort,
+		),
+		IOE.MapLeft[TunnelEndpoint](F.Bind1st(asTunnelError, cfg)),
+	)
+}
+
+func closeTunnel(ep TunnelEndpoint) IOE.IOEither[error, struct{}] {
+	return endpointCloseLens.Get(ep)()
+}
+
+// doGet runs one GET under the request context plus the HTTP timeout and
+// reads at most MaxHTTPBodyBytes+1 bytes of the body.
+func doGet(req request, ep TunnelEndpoint) IOE.IOEither[error, reply] {
+	cfg := reqCfgLens.Get(req)
+	return F.Pipe1(
+		IOE.TryCatchError(func() (reply, error) {
+			reqCtx, cancel := context.WithTimeout(reqCtxLens.Get(req), httpTimeout(cfg))
+			defer cancel()
+			httpReq, err := http.NewRequestWithContext(
+				reqCtx, http.MethodGet, endpointBaseURLLens.Get(ep)+reqPathLens.Get(req), nil,
+			)
+			if err != nil {
+				return reply{}, err
+			}
+			httpReq.SetBasicAuth(ConfigUserLens.Get(cfg), reqPasswordLens.Get(req))
+			httpReq.Header.Set("Accept", "application/json")
+			resp, err := http.DefaultClient.Do(httpReq)
+			if err != nil {
+				return reply{}, err
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(io.LimitReader(resp.Body, MaxHTTPBodyBytes+1))
+			return F.Pipe2(reply{}, replyStatusLens.Set(resp.StatusCode), replyBodyLens.Set(body)), err
+		}),
+		IOE.MapLeft[reply](F.Bind1st(httpTransportError, cfg)),
+	)
+}
+
+func httpTransportError(cfg Config, err error) error {
+	return NewProbeError(KindHTTP, cfg, err)
+}
+
+// fetch reads the password, opens the tunnel, and runs the GET. The tunnel
+// closes on both success and failure.
+func fetch(req request) IOE.IOEither[error, reply] {
+	return F.Pipe2(
+		IOE.Of[error](req),
+		IOE.Bind(reqPasswordLens.Set, readRequestPassword),
+		IOE.Chain(fetchThroughTunnel),
+	)
+}
+
+func fetchThroughTunnel(req request) IOE.IOEither[error, reply] {
+	return F.Pipe1(
+		F.Bind1st(doGet, req),
+		IOE.WithResource[reply](openTunnel(req), closeTunnel),
+	)
+}
+
+func oversizedError(cfg Config, _ reply) error {
+	return NewProbeError(KindOversizedOutput, cfg, fmt.Errorf("more than %d bytes", MaxHTTPBodyBytes))
+}
+
+func statusError(cfg Config, r reply) error {
+	pe := F.Pipe1(*NewProbeError(KindHTTP, cfg, nil), probeStatusLens.Set(replyStatusLens.Get(r)))
+	return &pe
+}
+
+func malformedError(cfg Config, cause error) error {
+	return NewProbeError(KindMalformedResponse, cfg, cause)
+}
+
+// checkedBody rejects an oversized body and any status other than 200.
+func checkedBody(cfg Config, r reply) E.Either[error, []byte] {
+	return F.Pipe3(
+		r,
+		E.FromPredicate(withinBodyCap, F.Bind1st(oversizedError, cfg)),
+		E.Chain(E.FromPredicate(isStatusOK, F.Bind1st(statusError, cfg))),
+		E.Map[error](replyBodyLens.Get),
+	)
+}
+
+func decodeJSON[T any](cfg Config, body []byte) E.Either[error, T] {
+	return F.Pipe1(
+		J.Unmarshal[T](body),
+		E.MapLeft[T](F.Bind1st(malformedError, cfg)),
+	)
+}
+
+func malformedThunk(cfg Config, cause error) func() error {
+	return F.Pipe2(cause, F.Bind1st(malformedError, cfg), F.Constant[error])
+}
+
+// requireDatabaseList accepts a list only when it reports "error": false
+// and carries a result.
+func requireDatabaseList(cfg Config, l databaseList) E.Either[error, []string] {
+	return F.Pipe3(
+		l,
+		O.FromPredicate(F.Flow2(databaseListError, reportsNoError)),
+		O.Chain(F.Flow2(databaseListResult, O.FromNillable2[[]string])),
+		E.FromOption[[]string](malformedThunk(cfg, errMalformed)),
+	)
+}
+
+// databaseNames also requires _system in the list, so a decoy server on the
+// port cannot report a database as absent.
+func databaseNames(cfg Config, l databaseList) E.Either[error, []string] {
+	return F.Pipe2(
+		l,
+		F.Bind1st(requireDatabaseList, cfg),
+		E.Chain(E.FromPredicate(
+			A.Any(isSystemName),
+			F.Pipe2(errNoSystem, F.Bind1st(malformedError, cfg), F.Constant1[[]string, error]),
+		)),
+	)
+}
+
+func presenceOf(cfg Config, names []string) Presence {
+	return F.Pipe1(
+		names,
+		F.Pipe2(
+			F.Pipe1(ConfigDatabaseLens.Get(cfg), P.IsStrictEqual[string]()),
+			A.Any,
+			P.Fold(F.Constant1[[]string](DatabaseAbsent), F.Constant1[[]string](DatabasePresent)),
+		),
+	)
+}
+
+func parsePresence(cfg Config, r reply) E.Either[error, Presence] {
+	return F.Pipe4(
+		r,
+		F.Bind1st(checkedBody, cfg),
+		E.Chain(F.Bind1st(decodeJSON[databaseList], cfg)),
+		E.Chain(F.Bind1st(databaseNames, cfg)),
+		E.Map[error](F.Bind1st(presenceOf, cfg)),
+	)
+}
+
+// requireCollectionList accepts a list only when it reports "error": false
+// and carries a result.
+func requireCollectionList(cfg Config, l collectionList) E.Either[error, []collectionEntry] {
+	return F.Pipe3(
+		l,
+		O.FromPredicate(F.Flow2(collectionListError, reportsNoError)),
+		O.Chain(F.Flow2(collectionListResult, O.FromNillable2[[]collectionEntry])),
+		E.FromOption[[]collectionEntry](malformedThunk(cfg, errMalformed)),
+	)
+}
+
+func emptyDatabaseError(cfg Config, _ int) error {
+	return NewProbeError(KindEmptyDatabase, cfg, nil)
+}
+
+func parseCollectionCount(cfg Config, r reply) E.Either[error, int] {
+	return F.Pipe5(
+		r,
+		F.Bind1st(checkedBody, cfg),
+		E.Chain(F.Bind1st(decodeJSON[collectionList], cfg)),
+		E.Chain(F.Bind1st(requireCollectionList, cfg)),
+		E.Map[error](F.Flow2(A.Filter(isUserCollection), A.Size[collectionEntry])),
+		E.Chain(E.FromPredicate(N.MoreThan(0), F.Bind1st(emptyDatabaseError, cfg))),
+	)
+}
+
+// CheckDatabaseExists lists the coordinator's databases from _system and
+// reports whether cfg.Database is among them. A reply that is not a
+// well-formed ArangoDB list fails instead of reading as "absent".
+func CheckDatabaseExists(ctx context.Context, cfg Config) IOE.IOEither[error, Presence] {
+	return F.Pipe4(
+		IOE.Of[error](cfg),
+		IOE.ChainEitherK(validateConfig),
+		IOE.Map[error](F.Bind1st(databaseListRequest, ctx)),
+		IOE.Chain(fetch),
+		IOE.ChainEitherK(F.Bind1st(parsePresence, cfg)),
+	)
+}
+
+// CheckDatabaseHasCollections counts the non-system collections of
+// cfg.Database. Zero fails with KindEmptyDatabase (exit 4); a missing
+// database fails with KindHTTP (exit 1).
+func CheckDatabaseHasCollections(ctx context.Context, cfg Config) IOE.IOEither[error, int] {
+	return F.Pipe4(
+		IOE.Of[error](cfg),
+		IOE.ChainEitherK(validateConfig),
+		IOE.Map[error](F.Bind1st(collectionListRequest, ctx)),
+		IOE.Chain(fetch),
+		IOE.ChainEitherK(F.Bind1st(parseCollectionCount, cfg)),
+	)
 }

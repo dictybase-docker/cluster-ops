@@ -172,6 +172,10 @@ var (
 		func(e ProbeError) ErrorKind { return e.Kind },
 		func(e ProbeError, v ErrorKind) ProbeError { e.Kind = v; return e },
 	)
+	probeStatusLens = L.MakeLens(
+		func(e ProbeError) int { return e.HTTPStatus },
+		func(e ProbeError, v int) ProbeError { e.HTTPStatus = v; return e },
+	)
 	probeDatabaseLens = L.MakeLens(
 		func(e ProbeError) string { return e.Database },
 		func(e ProbeError, v string) ProbeError { e.Database = v; return e },
