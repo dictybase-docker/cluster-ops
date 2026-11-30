@@ -403,3 +403,37 @@ func TestRunAndCollectRunsPreflightFirst(t *testing.T) {
 	requireJobKind(t, err, KindSecret)
 	require.Empty(t, h.created, "no Job may be created when the Secret preflight fails")
 }
+
+func TestExecuteJobFailsFastOnForbiddenWatchEvent(t *testing.T) {
+	h := newWatchHarness(t)
+	var once sync.Once
+	h.cs.PrependWatchReactor("pods", func(k8stesting.Action) (bool, watch.Interface, error) {
+		handled := false
+		var fw *watch.FakeWatcher
+		once.Do(func() {
+			handled = true
+			fw = watch.NewFake()
+			forbidden := apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", errors.New("rbac"))
+			time.AfterFunc(50*time.Millisecond, func() { fw.Error(&forbidden.ErrStatus) })
+		})
+		return handled, fw, nil
+	})
+	start := time.Now()
+	_, err := h.execute(t, context.Background(), staticLogs("", nil))
+	requireJobKind(t, err, KindAuth)
+	require.Less(t, time.Since(start), 3*time.Second)
+}
+
+func TestExecuteJobKeepsOversizedKindFromLogReader(t *testing.T) {
+	oversized := NewJobError(KindOversizedOutput, errors.New("too much"))
+	_, err := runTerminated(t, corev1.PodSucceeded, 0, staticLogs("", oversized), nil)
+	requireJobKind(t, err, KindOversizedOutput)
+}
+
+func TestBoundedReadRejectsOversizedStream(t *testing.T) {
+	got, err := boundedRead(strings.NewReader(strings.Repeat("x", MaxLogBytes)))
+	require.NoError(t, err)
+	require.Len(t, got, MaxLogBytes)
+	_, err = boundedRead(strings.NewReader(strings.Repeat("x", MaxLogBytes+1)))
+	requireJobKind(t, err, KindOversizedOutput)
+}

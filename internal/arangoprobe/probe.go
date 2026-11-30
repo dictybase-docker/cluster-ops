@@ -169,6 +169,7 @@ func tunnelError(opts kube.ForwardOpts, cause error) error {
 func openForwardTunnel(
 	dialTimeout time.Duration, ctx context.Context, clients kube.Clients, opts kube.ForwardOpts,
 ) IOE.IOEither[error, TunnelEndpoint] {
+	// stylecheck:allow-trycatch-iferr the dial timer must be stopped and the session released on every branch
 	return IOE.TryCatchError(func() (TunnelEndpoint, error) {
 		sessionCtx, cancelSession := context.WithCancel(ctx)
 		dialTimer := time.AfterFunc(dialTimeout, cancelSession)
@@ -214,17 +215,26 @@ type reply struct {
 // missing key fail instead of decoding to a zero value.
 type databaseList struct {
 	Error  *bool     `json:"error"`
+	Code   *int      `json:"code"`
 	Result *[]string `json:"result"`
 }
 
+// collectionEntry is one raw collection record; both fields are required.
 type collectionEntry struct {
-	Name     string `json:"name"`
-	IsSystem *bool  `json:"isSystem"`
+	Name     *string `json:"name"`
+	IsSystem *bool   `json:"isSystem"`
+}
+
+// collection is a validated collectionEntry.
+type collection struct {
+	name     string
+	isSystem bool
 }
 
 // collectionList is GET /_db/<db>/_api/collection.
 type collectionList struct {
 	Error  *bool              `json:"error"`
+	Code   *int               `json:"code"`
 	Result *[]collectionEntry `json:"result"`
 }
 
@@ -269,13 +279,46 @@ var (
 	// nor named with the "_" system prefix.
 	isUserCollection = F.Pipe1(
 		P.Not(F.Flow2(collectionName, S.HasPrefix("_"))),
-		P.And(F.Flow3(collectionIsSystem, O.FromNillable2[bool], O.Fold(F.Constant(true), isFalse))),
+		P.And(F.Flow2(collectionIsSystem, isFalse)),
 	)
+
+	collectionNameLens = L.MakeLens(
+		func(c collection) string { return c.name },
+		func(c collection, v string) collection { c.name = v; return c },
+	)
+	collectionIsSystemLens = L.MakeLens(
+		func(c collection) bool { return c.isSystem },
+		func(c collection, v bool) collection { c.isSystem = v; return c },
+	)
+
+	isOKCode = F.Pipe1(http.StatusOK, P.IsStrictEqual[int]())
 )
 
-func collectionName(c collectionEntry) string { return c.Name }
+func collectionName(c collection) string { return collectionNameLens.Get(c) }
 
-func collectionIsSystem(c collectionEntry) *bool { return c.IsSystem }
+func collectionIsSystem(c collection) bool { return collectionIsSystemLens.Get(c) }
+
+func entryName(e collectionEntry) O.Option[string] { return O.FromNillable2(e.Name) }
+
+func entryIsSystem(e collectionEntry) O.Option[bool] { return O.FromNillable2(e.IsSystem) }
+
+// validCollection requires both name and isSystem on a collection record.
+func validCollection(e collectionEntry) O.Option[collection] {
+	return F.Pipe2(
+		O.Of(collection{}),
+		O.ApS(collectionNameLens.Set, entryName(e)),
+		O.ApS(collectionIsSystemLens.Set, entryIsSystem(e)),
+	)
+}
+
+// reportsOK is true only for an explicit "code": 200.
+func reportsOK(code *int) bool {
+	return F.Pipe2(code, O.FromNillable2[int], O.Fold(F.Constant(false), isOKCode))
+}
+
+func databaseListCode(l databaseList) *int { return l.Code }
+
+func collectionListCode(l collectionList) *int { return l.Code }
 
 func databaseListError(l databaseList) *bool { return l.Error }
 
@@ -366,6 +409,7 @@ func closeTunnel(ep TunnelEndpoint) IOE.IOEither[error, struct{}] {
 func doGet(req request, ep TunnelEndpoint) IOE.IOEither[error, reply] {
 	cfg := reqCfgLens.Get(req)
 	return F.Pipe1(
+		// stylecheck:allow-trycatch-iferr net/http needs the request, the response, and a deferred Body.Close
 		IOE.TryCatchError(func() (reply, error) {
 			reqCtx, cancel := context.WithTimeout(reqCtxLens.Get(req), httpTimeout(cfg))
 			defer cancel()
@@ -445,11 +489,12 @@ func malformedThunk(cfg Config, cause error) func() error {
 }
 
 // requireDatabaseList accepts a list only when it reports "error": false
-// and carries a result.
+// and "code": 200 and carries a result.
 func requireDatabaseList(cfg Config, l databaseList) E.Either[error, []string] {
-	return F.Pipe3(
+	return F.Pipe4(
 		l,
 		O.FromPredicate(F.Flow2(databaseListError, reportsNoError)),
+		O.Chain(O.FromPredicate(F.Flow2(databaseListCode, reportsOK))),
 		O.Chain(F.Flow2(databaseListResult, O.FromNillable2[[]string])),
 		E.FromOption[[]string](malformedThunk(cfg, errMalformed)),
 	)
@@ -490,13 +535,15 @@ func parsePresence(cfg Config, r reply) E.Either[error, Presence] {
 }
 
 // requireCollectionList accepts a list only when it reports "error": false
-// and carries a result.
-func requireCollectionList(cfg Config, l collectionList) E.Either[error, []collectionEntry] {
-	return F.Pipe3(
+// and "code": 200, and every record carries a name and an isSystem flag.
+func requireCollectionList(cfg Config, l collectionList) E.Either[error, []collection] {
+	return F.Pipe5(
 		l,
 		O.FromPredicate(F.Flow2(collectionListError, reportsNoError)),
+		O.Chain(O.FromPredicate(F.Flow2(collectionListCode, reportsOK))),
 		O.Chain(F.Flow2(collectionListResult, O.FromNillable2[[]collectionEntry])),
-		E.FromOption[[]collectionEntry](malformedThunk(cfg, errMalformed)),
+		O.Chain(O.TraverseArray(validCollection)),
+		E.FromOption[[]collection](malformedThunk(cfg, errMalformed)),
 	)
 }
 
@@ -510,7 +557,7 @@ func parseCollectionCount(cfg Config, r reply) E.Either[error, int] {
 		F.Bind1st(checkedBody, cfg),
 		E.Chain(F.Bind1st(decodeJSON[collectionList], cfg)),
 		E.Chain(F.Bind1st(requireCollectionList, cfg)),
-		E.Map[error](F.Flow2(A.Filter(isUserCollection), A.Size[collectionEntry])),
+		E.Map[error](F.Flow2(A.Filter(isUserCollection), A.Size[collection])),
 		E.Chain(E.FromPredicate(N.MoreThan(0), F.Bind1st(emptyDatabaseError, cfg))),
 	)
 }

@@ -189,6 +189,12 @@ func TestCheckDatabaseExistsRejectsUntrustedReplies(t *testing.T) {
 		"missing _system": {
 			replyJSON(http.StatusOK, `{"error":false,"code":200,"result":["other"]}`), KindMalformedResponse,
 		},
+		"missing code": {
+			replyJSON(http.StatusOK, `{"error":false,"result":["_system","content"]}`), KindMalformedResponse,
+		},
+		"wrong code": {
+			replyJSON(http.StatusOK, `{"error":false,"code":201,"result":["_system","content"]}`), KindMalformedResponse,
+		},
 		"error true": {
 			replyJSON(http.StatusOK, `{"error":true,"code":200,"result":["_system"]}`), KindMalformedResponse,
 		},
@@ -246,6 +252,15 @@ func TestCheckDatabaseHasCollectionsFailures(t *testing.T) {
 		kind    ErrorKind
 	}{
 		"missing result": {replyJSON(http.StatusOK, `{}`), KindMalformedResponse},
+		"missing code": {
+			replyJSON(http.StatusOK, `{"error":false,"result":[{"name":"a","isSystem":false}]}`), KindMalformedResponse,
+		},
+		"entry without name": {
+			replyJSON(http.StatusOK, `{"error":false,"code":200,"result":[{"isSystem":false}]}`), KindMalformedResponse,
+		},
+		"entry without isSystem": {
+			replyJSON(http.StatusOK, `{"error":false,"code":200,"result":[{"name":"a"}]}`), KindMalformedResponse,
+		},
 		"missing database": {
 			replyJSON(http.StatusNotFound, `{"error":true,"errorNum":1228,"code":404}`), KindHTTP,
 		},

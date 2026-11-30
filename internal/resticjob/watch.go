@@ -24,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/tools/cache"
 	watchtools "k8s.io/client-go/tools/watch"
@@ -245,14 +246,6 @@ func terminalPhase(pod *corev1.Pod) O.Option[observation] {
 	return F.Pipe2(pod, O.FromPredicate(isTerminalPhase), O.Map(podObservation))
 }
 
-// classifyPod settles on a pod that finished or can never start.
-func classifyPod(pod *corev1.Pod) O.Option[observation] {
-	return F.Pipe1(
-		terminalPhase(pod),
-		O.Alt(F.Nullary2(F.Constant(pod), terminalWaiting)),
-	)
-}
-
 // controlledBy accepts only pods of the created Job: by controller UID when
 // the API server assigned one, by the job-name label otherwise.
 func controlledBy(job *batchv1.Job, pod *corev1.Pod) bool {
@@ -288,7 +281,8 @@ func podEventObservation(job *batchv1.Job, ev watch.Event) O.Option[observation]
 	case ev.Type == watch.Deleted:
 		return O.Some(podDeleted(pod))
 	default:
-		return classifyPod(pod)
+		// A pod that finished, or one that can never start.
+		return F.Pipe1(terminalPhase(pod), O.Alt(F.Nullary2(F.Constant(pod), terminalWaiting)))
 	}
 }
 
@@ -349,6 +343,34 @@ func (s *settler) guard(err error) {
 	}
 }
 
+// inspect guards the Status of a streamed watch.Error event, which the
+// reflector would otherwise only log and retry.
+func (s *settler) inspect(ev watch.Event) (watch.Event, bool) {
+	if ev.Type == watch.Error {
+		s.guard(apierrors.FromObject(ev.Object))
+	}
+	return ev, true
+}
+
+// guardWatch applies guard to the watch call and inspect to its events.
+func (s *settler) guardWatch(w watch.Interface, err error) (watch.Interface, error) {
+	s.guard(err)
+	if err != nil {
+		return w, err
+	}
+	return watch.Filter(w, s.inspect), nil
+}
+
+// until runs one observer; an error other than the deadline or the
+// cancellation settles the run, so it is never silently dropped.
+func (s *settler) until(
+	ctx context.Context, lw cache.ListerWatcher, obj runtime.Object, cond watchtools.ConditionFunc,
+) {
+	if _, err := watchtools.UntilWithSync(ctx, lw, obj, nil, cond); err != nil && !wait.Interrupted(err) {
+		s.settle(errObservation(fmt.Errorf("watch %T: %w", obj, err)))
+	}
+}
+
 func (s *settler) podListWatch(r run) cache.ListerWatcher {
 	pods := runClientsLens.Get(r).Kube.CoreV1().Pods(SpecNamespaceLens.Get(runSpecLens.Get(r)))
 	selector := jobNameLabel + "=" + runJobLens.Get(r).Name
@@ -363,9 +385,7 @@ func (s *settler) podListWatch(r run) cache.ListerWatcher {
 		},
 		WatchFuncWithContext: func(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
 			opts.LabelSelector = selector
-			w, err := pods.Watch(ctx, opts)
-			s.guard(err)
-			return w, err
+			return s.guardWatch(pods.Watch(ctx, opts))
 		},
 	}, runClientsLens.Get(r).Kube)
 }
@@ -384,9 +404,7 @@ func (s *settler) jobListWatch(r run) cache.ListerWatcher {
 		},
 		WatchFuncWithContext: func(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
 			opts.FieldSelector = selector
-			w, err := jobs.Watch(ctx, opts)
-			s.guard(err)
-			return w, err
+			return s.guardWatch(jobs.Watch(ctx, opts))
 		},
 	}, runClientsLens.Get(r).Kube)
 }
@@ -400,12 +418,10 @@ func watchUntilSettled(r run) O.Option[observation] {
 	job := runJobLens.Get(r)
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		_, _ = watchtools.UntilWithSync(watchCtx, s.podListWatch(r), &corev1.Pod{}, nil,
-			s.condition(F.Bind1st(podEventObservation, job)))
+		s.until(watchCtx, s.podListWatch(r), &corev1.Pod{}, s.condition(F.Bind1st(podEventObservation, job)))
 	})
 	wg.Go(func() {
-		_, _ = watchtools.UntilWithSync(watchCtx, s.jobListWatch(r), &batchv1.Job{}, nil,
-			s.condition(F.Bind1st(jobEventObservation, job)))
+		s.until(watchCtx, s.jobListWatch(r), &batchv1.Job{}, s.condition(F.Bind1st(jobEventObservation, job)))
 	})
 	wg.Wait()
 	return s.obs
@@ -417,9 +433,11 @@ func terminatedPod(r run) O.Option[*corev1.Pod] {
 	job := runJobLens.Get(r)
 	opts := metav1.ListOptions{}
 	opts.LabelSelector = jobNameLabel + "=" + job.Name
-	list, err := runClientsLens.Get(r).Kube.CoreV1().Pods(job.Namespace).List(
-		context.WithoutCancel(runCtxLens.Get(r)), opts,
-	)
+	// A fresh, bounded context: the watch context is already done, and a
+	// hung List must not block the cleanup that follows.
+	listCtx, cancel := context.WithTimeout(context.WithoutCancel(runCtxLens.Get(r)), DefaultCleanupTimeout)
+	defer cancel()
+	list, err := runClientsLens.Get(r).Kube.CoreV1().Pods(job.Namespace).List(listCtx, opts)
 	if err != nil {
 		return O.None[*corev1.Pod]()
 	}
@@ -499,7 +517,7 @@ func nonZeroExit(pod *corev1.Pod, logs E.Either[error, []byte]) error {
 	return &je
 }
 
-func logReadError(pod *corev1.Pod, err error) error {
+func newLogReadError(pod *corev1.Pod, err error) error {
 	je := F.Pipe3(
 		JobError{},
 		jobErrKindLens.Set(KindLogRead),
@@ -507,6 +525,21 @@ func logReadError(pod *corev1.Pod, err error) error {
 		jobErrCauseLens.Set(err),
 	)
 	return &je
+}
+
+func jobErrorWithPod(pod *corev1.Pod, je *JobError) error {
+	out := F.Pipe1(*je, jobErrPodNameLens.Set(pod.Name))
+	return &out
+}
+
+// logReadError keeps a classified reader error (KindOversizedOutput) and
+// classifies any other failure as KindLogRead.
+func logReadError(pod *corev1.Pod, err error) error {
+	return F.Pipe2(
+		err,
+		asJobError,
+		O.Fold(F.Nullary2(F.Constant(err), F.Bind1st(newLogReadError, pod)), F.Bind1st(jobErrorWithPod, pod)),
+	)
 }
 
 func oversizedError(pod *corev1.Pod, _ []byte) error {
@@ -671,19 +704,35 @@ func RunAndCollect(
 	)
 }
 
+func oversizedLogError(_ []byte) error {
+	return NewJobError(KindOversizedOutput, fmt.Errorf("more than %d bytes of output", MaxLogBytes))
+}
+
+// boundedRead reads one byte past MaxLogBytes, so a truncated stream fails
+// with KindOversizedOutput instead of passing as complete output.
+func boundedRead(r io.Reader) ([]byte, error) {
+	buf, err := io.ReadAll(io.LimitReader(r, MaxLogBytes+1))
+	return E.UnwrapError(F.Pipe1(
+		E.TryCatchError(buf, err),
+		E.Chain(E.FromPredicate(withinLogCap, oversizedLogError)),
+	))
+}
+
 func readKubeLogs(clients kube.Clients, ctx context.Context, ns, pod, container string) ([]byte, error) {
+	logCtx, cancel := context.WithTimeout(ctx, DefaultLogTimeout)
+	defer cancel()
 	opts := &corev1.PodLogOptions{}
 	opts.Container = container
-	stream, err := clients.Kube.CoreV1().Pods(ns).GetLogs(pod, opts).Stream(ctx)
+	stream, err := clients.Kube.CoreV1().Pods(ns).GetLogs(pod, opts).Stream(logCtx)
 	if err != nil {
 		return nil, err
 	}
 	defer stream.Close()
-	return io.ReadAll(io.LimitReader(stream, MaxLogBytes+1))
+	return boundedRead(stream)
 }
 
-// KubeLogReader streams the container log through the API server and reads
-// at most MaxLogBytes+1 bytes, so ExecuteJob can detect truncation.
+// KubeLogReader streams the container log through the API server under
+// DefaultLogTimeout and fails with KindOversizedOutput past MaxLogBytes.
 func KubeLogReader(clients kube.Clients) LogReader {
 	return func(ctx context.Context, ns, pod, container string) ([]byte, error) {
 		return readKubeLogs(clients, ctx, ns, pod, container)

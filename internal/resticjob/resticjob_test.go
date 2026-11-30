@@ -199,7 +199,7 @@ func TestParseSnapshotsJSON(t *testing.T) {
 		require.NoError(t, err, in)
 		require.Equal(t, strings.TrimSpace(in), string(got))
 	}
-	for _, in := range []string{"", "{}", snapshotsJSON[:20]} {
+	for _, in := range []string{"", "{}", "null", `"text"`, "42", snapshotsJSON[:20]} {
 		_, err := E.UnwrapError(ParseSnapshotsJSON([]byte(in)))
 		requireJobKind(t, err, KindMalformedOutput)
 	}
@@ -235,6 +235,11 @@ func TestFilterSnapshotPathsRejectsMalformedStreams(t *testing.T) {
 		"truncated line": ndjson(lsHeader, lsDir, lsFile[:30]),
 		"empty":          {},
 		"oversized line": ndjson(lsHeader, `{"pad":"`+strings.Repeat("x", 2<<20)+`"}`),
+		"null line":      ndjson(lsHeader, "null"),
+		"header no id":   ndjson(`{"struct_type":"snapshot"}`, lsDir),
+		"node no path":   ndjson(lsHeader, `{"name":"x","struct_type":"node"}`, lsDir),
+		"unknown type":   ndjson(lsHeader, `{"struct_type":"summary","path":"/arangodump/content"}`, lsDir),
+		"second header":  ndjson(lsHeader, lsDir, lsHeader),
 	} {
 		_, err := E.UnwrapError(FilterSnapshotPaths(raw, contentPath))
 		requireJobKind(t, err, KindMalformedOutput)
