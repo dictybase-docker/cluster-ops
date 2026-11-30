@@ -12,7 +12,7 @@ Back to: [ArangoDB Deploy Guide](../../arangodb-deploy.md)
 - Databases created
 - Production object storage configured
 
-> **No loader has a `Pulumi.dcr-kube1.yaml` in this repo** — only `Pulumi.experiments.yaml` / `Pulumi.dev.yaml` / `Pulumi.staging.yaml`. Author the production stack config first; the recipe refuses to run without it.
+> **Only `load-uniprot-mapping` has a `Pulumi.dcr-kube1.yaml` in this repo.** The other loaders have only `Pulumi.experiments.yaml` / `Pulumi.dev.yaml` / `Pulumi.staging.yaml`. Author the production stack config first; the recipe refuses to run without it.
 
 ## Graph Dumps (arangodb-dataloader)
 
@@ -26,20 +26,22 @@ Imports MinIO `export/chado` → `chado`, `export/cgm_ddb` → `cgm_ddb`.
 just arangodb deploy-loader --folder arangodb-dataloader
 ```
 
-## Content and UniProt
+## Content
 
 ```bash
 just arangodb deploy-loader --folder load-content-from-s3
-just arangodb deploy-loader --folder load-uniprot-mapping
 ```
 
-Neither project has `Pulumi.dcr-kube1.yaml` — only `dev`, `experiments`, and `staging` configs.
+`load-content-from-s3` has no `Pulumi.dcr-kube1.yaml` config.
+
+The same recipe also applies `load-uniprot-mapping`. That loader writes to Redis, not to ArangoDB. Refer to [UniProt mapping details](../redis/uniprot-mapping.md).
 
 ## Recipe Behavior
 
 1. Checks `<folder>/Pulumi.yaml` and `<folder>/Pulumi.<stack>.yaml` both exist
-2. Runs `ensure-stack` → `preview` → `create-resource`
-3. Lists Jobs in `--namespace` (default `prod`)
+2. Reads `properties.namespace` from the stack file. A different `--namespace` stops the recipe before any change
+3. Runs `ensure-stack` → `preview` → `create-resource`
+4. Lists the Jobs in the namespace of the stack file
 
 ### Flags
 
@@ -47,10 +49,11 @@ Neither project has `Pulumi.dcr-kube1.yaml` — only `dev`, `experiments`, and `
 |------|----------|-------------|
 | `--folder` | Yes | Loader project directory |
 | `--stack` | No | From `$PULUMI_STACK` or explicit, no `dev` fallback |
+| `--namespace` | No | From `properties.namespace` of the stack file. A mismatch fails |
 
 ### Current State
 
-Exits with "author it before deploying" error because `arangodb-dataloader/Pulumi.dcr-kube1.yaml` does not exist.
+Exits with a "does not exist" error because `arangodb-dataloader/Pulumi.dcr-kube1.yaml` does not exist.
 
 ### Job Monitoring
 

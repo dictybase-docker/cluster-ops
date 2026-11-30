@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="1010" viewBox="0 0 1500 1010">
+  <title>Redis Deploy Workflow</title>
+  <rect width="1500" height="1010" fill="#fff"/>
+  <g font-family="Helvetica, Arial, sans-serif" text-anchor="middle">
+    <text x="750" y="46" font-size="38" font-weight="bold" fill="#1f2937">Redis Deploy Workflow</text>
+    <text x="750" y="80" font-size="21" fill="#4b5563">Run every step inside: just cluster-env --env prod --cluster &lt;prod-cluster&gt;</text>
+  </g>
+  <rect x="20" y="105" width="560" height="885" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2"/>
+  <text x="300.0" y="141" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="25" font-weight="bold" fill="#1f2937">Deploy (in this order)</text>
+  <g transform="translate(40 160)">
+    <rect width="520" height="100" rx="10" fill="#e0f2fe" stroke="#0369a1" stroke-width="2"/>
+    <text x="14" y="29" font-family="Helvetica, Arial, sans-serif" font-size="22" font-weight="bold" fill="#111827">1. Pool Check</text>
+    <text x="14" y="53" font-family="Menlo, Courier, monospace" font-size="17" fill="#1e3a8a">just redis check-pool</text>
+    <text x="14" y="75" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#374151">3 Ready nodes: pool=database, dedicated taint</text>
+  </g>
+  <path d="M300.0 262 V282" fill="none" stroke="#64748b" stroke-width="2"/>
+  <path d="M294.0 281 h12 l-6 9 Z" fill="#64748b"/>
+  <g transform="translate(40 290)">
+    <rect width="520" height="100" rx="10" fill="#e0f2fe" stroke="#0369a1" stroke-width="2"/>
+    <text x="14" y="29" font-family="Helvetica, Arial, sans-serif" font-size="22" font-weight="bold" fill="#111827">2. Install Redis</text>
+    <text x="14" y="53" font-family="Menlo, Courier, monospace" font-size="17" fill="#1e3a8a">just redis deploy</text>
+    <text x="14" y="75" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#374151">Deployment + Service redis (:6379), 50Gi PVC redis-data</text>
+  </g>
+  <path d="M300.0 392 V412" fill="none" stroke="#64748b" stroke-width="2"/>
+  <path d="M294.0 411 h12 l-6 9 Z" fill="#64748b"/>
+  <g transform="translate(40 420)">
+    <rect width="520" height="192" rx="10" fill="#fef3c7" stroke="#b45309" stroke-width="2"/>
+    <text x="14" y="29" font-family="Helvetica, Arial, sans-serif" font-size="22" font-weight="bold" fill="#111827">3. Load UniProt Mappings</text>
+    <text x="14" y="53" font-family="Menlo, Courier, monospace" font-size="17" fill="#1e3a8a">just arangodb deploy-loader \</text>
+    <text x="14" y="77" font-family="Menlo, Courier, monospace" font-size="17" fill="#1e3a8a">    --folder load-uniprot-mapping</text>
+    <text x="14" y="101" font-family="Menlo, Courier, monospace" font-size="17" fill="#1e3a8a">just redis verify-uniprot</text>
+    <text x="14" y="123" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#374151">One-shot Job: rest.uniprot.org -&gt; Redis hashes</text>
+    <text x="14" y="145" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#374151">GENE2UNIPROT/gene, UNIPROT2NAME/uniprot</text>
+    <text x="14" y="167" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#374151">graphql-server needs them for GO annotations</text>
+  </g>
+  <path d="M300.0 614 V634" fill="none" stroke="#64748b" stroke-width="2"/>
+  <path d="M294.0 633 h12 l-6 9 Z" fill="#64748b"/>
+  <g transform="translate(40 642)">
+    <rect width="520" height="170" rx="10" fill="#e0f2fe" stroke="#0369a1" stroke-width="2"/>
+    <text x="14" y="29" font-family="Helvetica, Arial, sans-serif" font-size="22" font-weight="bold" fill="#111827">4. Backup</text>
+    <text x="14" y="53" font-family="Menlo, Courier, monospace" font-size="17" fill="#1e3a8a">just redis configure-backup-secrets \</text>
+    <text x="14" y="77" font-family="Menlo, Courier, monospace" font-size="17" fill="#1e3a8a">    --restic-password '&lt;restic-pass&gt;'</text>
+    <text x="14" y="101" font-family="Menlo, Courier, monospace" font-size="17" fill="#1e3a8a">just redis deploy-backup</text>
+    <text x="14" y="123" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#374151">redis-backup-sa, bucket restic-redis-backup-&lt;project&gt;</text>
+    <text x="14" y="145" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#374151">daily 01:00 CronJob + immediate first Job</text>
+  </g>
+  <path d="M300.0 814 V834" fill="none" stroke="#64748b" stroke-width="2"/>
+  <path d="M294.0 833 h12 l-6 9 Z" fill="#64748b"/>
+  <g transform="translate(40 842)">
+    <rect width="520" height="100" rx="10" fill="#dcfce7" stroke="#15803d" stroke-width="2"/>
+    <text x="14" y="29" font-family="Helvetica, Arial, sans-serif" font-size="22" font-weight="bold" fill="#111827">6. Verify</text>
+    <text x="14" y="53" font-family="Menlo, Courier, monospace" font-size="17" fill="#1e3a8a">just redis verify</text>
+    <text x="14" y="75" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#374151">Pool, pod Ready, PVC Bound, Service :6379, PING</text>
+  </g>
+  <rect x="600" y="105" width="560" height="885" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2"/>
+  <text x="880.0" y="141" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="25" font-weight="bold" fill="#1f2937">4. Restore (only when needed)</text>
+  <g transform="translate(620 160)">
+    <rect width="520" height="146" rx="10" fill="#ccfbf1" stroke="#0f766e" stroke-width="2"/>
+    <text x="14" y="29" font-family="Helvetica, Arial, sans-serif" font-size="22" font-weight="bold" fill="#111827">Same-cluster DR restore</text>
+    <text x="14" y="53" font-family="Menlo, Courier, monospace" font-size="17" fill="#1e3a8a">just redis configure-restore</text>
+    <text x="14" y="77" font-family="Menlo, Courier, monospace" font-size="17" fill="#1e3a8a">just redis apply-restore</text>
+    <text x="14" y="99" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#374151">Reads gs://restic-redis-backup-&lt;project&gt;</text>
+    <text x="14" y="121" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#374151">Loads the RDB, then MIGRATE + BGSAVE</text>
+  </g>
+  <g transform="translate(620 336)">
+    <rect width="520" height="220" rx="10" fill="#ccfbf1" stroke="#0f766e" stroke-width="2"/>
+    <text x="14" y="29" font-family="Helvetica, Arial, sans-serif" font-size="22" font-weight="bold" fill="#111827">Cross-cluster bootstrap</text>
+    <text x="14" y="53" font-family="Menlo, Courier, monospace" font-size="17" fill="#1e3a8a">just redis configure-source-secrets \</text>
+    <text x="14" y="77" font-family="Menlo, Courier, monospace" font-size="17" fill="#1e3a8a">    --restic-password '&lt;source-pass&gt;' \</text>
+    <text x="14" y="101" font-family="Menlo, Courier, monospace" font-size="17" fill="#1e3a8a">    --gcs-project &lt;source-project-id&gt; \</text>
+    <text x="14" y="125" font-family="Menlo, Courier, monospace" font-size="17" fill="#1e3a8a">    --gcs-key-file &lt;reader-key.json&gt;</text>
+    <text x="14" y="149" font-family="Menlo, Courier, monospace" font-size="17" fill="#1e3a8a">just redis bootstrap-from-snapshot \</text>
+    <text x="14" y="173" font-family="Menlo, Courier, monospace" font-size="17" fill="#1e3a8a">    --bucket restic-redis-backup-&lt;source&gt;</text>
+    <text x="14" y="195" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#374151">Source cluster grants a bucket reader key first</text>
+  </g>
+  <g transform="translate(620 586)">
+    <rect width="520" height="100" rx="10" fill="#fef3c7" stroke="#b45309" stroke-width="2"/>
+    <text x="14" y="29" font-family="Helvetica, Arial, sans-serif" font-size="22" font-weight="bold" fill="#111827">After any restore</text>
+    <text x="14" y="53" font-family="Menlo, Courier, monospace" font-size="17" fill="#1e3a8a">just redis verify-uniprot</text>
+    <text x="14" y="75" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#374151">If it fails, run step 3 again (safe to re-run)</text>
+  </g>
+  <rect x="1180" y="105" width="300" height="885" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2"/>
+  <text x="1330.0" y="141" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="25" font-weight="bold" fill="#1f2937">5. Teardown (optional)</text>
+  <g transform="translate(1195 160)">
+    <rect width="270" height="192" rx="10" fill="#fee2e2" stroke="#b91c1c" stroke-width="2"/>
+    <text x="14" y="29" font-family="Helvetica, Arial, sans-serif" font-size="22" font-weight="bold" fill="#111827">Destructive. Clone only.</text>
+    <text x="14" y="53" font-family="Menlo, Courier, monospace" font-size="17" fill="#1e3a8a">just redis teardown \</text>
+    <text x="14" y="77" font-family="Menlo, Courier, monospace" font-size="17" fill="#1e3a8a">  --namespace prod \</text>
+    <text x="14" y="101" font-family="Menlo, Courier, monospace" font-size="17" fill="#1e3a8a">  --delete-pvc yes</text>
+    <text x="14" y="123" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#374151">Deletes PVC redis-data:</text>
+    <text x="14" y="145" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#374151">all Redis keys are lost.</text>
+    <text x="14" y="167" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#374151">Not part of a normal deploy.</text>
+  </g>
+</svg>

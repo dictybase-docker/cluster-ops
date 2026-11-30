@@ -11,11 +11,12 @@ Provisioning guide for production **standalone Redis 8** on kOps `stateful-db`.
 - [Quick Reference](#quick-reference)
 - [1. Pool Check](#1-pool-check)
 - [2. Install Redis](#2-install-redis)
-- [3. Backup & Restore](#3-backup--restore)
-- [4. Teardown](#4-teardown)
-- [5. Verify](#5-verify)
-- [6. Troubleshooting](#6-troubleshooting)
-- [7. Related Documents](#7-related-documents)
+- [3. Load UniProt Mappings](#3-load-uniprot-mappings)
+- [4. Backup & Restore](#4-backup--restore)
+- [5. Teardown](#5-teardown)
+- [6. Verify](#6-verify)
+- [7. Troubleshooting](#7-troubleshooting)
+- [8. Related Documents](#8-related-documents)
 
 ---
 
@@ -34,14 +35,19 @@ just redis check-pool
 #    dictycr-balanced, unauthenticated)
 just redis deploy
 
-# 3. Backup wiring — creates the redis-backup-sa identity + key, stores the
+# 3. Load the UniProt gene mappings that graphql-server needs for
+#    GO annotations (one-shot Job, safe to re-run)
+just arangodb deploy-loader --folder load-uniprot-mapping
+just redis verify-uniprot
+
+# 4. Backup wiring — creates the redis-backup-sa identity + key, stores the
 #    restic repository password and GCS wiring in Secret redis-backup-auth,
 #    then deploys the backup bucket + CronJob (daily 1AM) and runs the
 #    first backup immediately
 just redis configure-backup-secrets --restic-password '<restic-pass>'
 just redis deploy-backup
 
-# 4. Verify installation
+# 5. Verify installation
 just redis verify
 ```
 
@@ -93,7 +99,19 @@ just redis deploy
 
 ---
 
-## 3. Backup & Restore
+## 3. Load UniProt Mappings
+
+One-shot Job that loads the UniProt gene mappings into Redis. The GraphQL server needs them for GO annotations. Without them, the GO query fails with `no UniProt ID found for gene`.
+→ [UniProt mapping details](reference/redis/uniprot-mapping.md)
+
+```bash
+just arangodb deploy-loader --folder load-uniprot-mapping
+just redis verify-uniprot
+```
+
+---
+
+## 4. Backup & Restore
 
 Daily restic backup to `gs://restic-redis-backup-<project-id>` through the redis-scoped `redis-backup-sa` identity, plus an immediate first run. For same-cluster recovery (`configure-restore` + `apply-restore`) or cross-cluster bootstrap (`bootstrap-from-snapshot`), refer to the restore reference.
 Run `configure-backup-secrets` as `sa-manager` (`just gcp-cluster rotate-to-manager`). The `kops-cluster-creator` identity cannot create SA keys.
@@ -106,7 +124,7 @@ just redis deploy-backup
 
 ---
 
-## 4. Teardown
+## 5. Teardown
 
 **Destructive. Clone only.** Deletes the data PVC — all Redis data.
 → [Teardown details](reference/redis/teardown.md)
@@ -117,7 +135,7 @@ just redis teardown --namespace prod --delete-pvc yes
 
 ---
 
-## 5. Verify
+## 6. Verify
 
 Read-only checks plus one `PING` handshake. Exits non-zero if any check fails.
 → [Verify details](reference/redis/verify.md)
@@ -128,17 +146,18 @@ just redis verify
 
 ---
 
-## 6. Troubleshooting
+## 7. Troubleshooting
 
 → [Full troubleshooting table](reference/redis/troubleshooting.md)
 
 ---
 
-## 7. Related Documents
+## 8. Related Documents
 
 **Reference details for this guide:**
 - [Pool requirements](reference/redis/pool-requirements.md)
 - [Install details](reference/redis/install.md)
+- [UniProt mapping details](reference/redis/uniprot-mapping.md)
 - [Backup details](reference/redis/backup.md)
 - [Restore and bootstrap details](reference/redis/restore.md)
 - [Teardown details](reference/redis/teardown.md)
