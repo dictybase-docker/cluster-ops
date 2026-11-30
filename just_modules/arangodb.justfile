@@ -1648,6 +1648,54 @@ mcp-configure-pi:
     trap - EXIT
     echo "Added server 'arangodb' to $CONFIG. Check it with: pi mcp list"
 
+# Internal: run a one-shot pod and print its logs; exit with the container's
+# exit code. Never attach (kubectl run -i): a short-lived container either
+# exits before the attach (CONTAINER_EXITED) or prints before it, and the
+# output is lost. Start detached, wait for a terminal phase, read the logs,
+# and delete the pod on every exit path.
+# Usage: just arangodb _pod-output --namespace <ns> --pod <name> --image <ref> --overrides <json> [--timeout <s>]
+[arg("namespace", long="namespace", short="n", help="Namespace to run the pod in")]
+[arg("pod", long="pod", short="p", help="Pod name (unique per call)")]
+[arg("image", long="image", short="m", help="Container image")]
+[arg("overrides", long="overrides", short="o", help="kubectl run --overrides JSON")]
+[arg("timeout", long="timeout", short="t", help="Seconds to wait for the pod to finish (default 300)")]
+[group('arangodb')]
+[private]
+[no-cd]
+_pod-output namespace pod image overrides timeout="300":
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    NS={{ quote(namespace) }}
+    POD={{ quote(pod) }}
+    TIMEOUT={{ quote(timeout) }}
+    if [[ -z "$NS" || -z "$POD" || ! "$TIMEOUT" =~ ^[0-9]+$ ]]; then
+        echo "Error: --namespace and --pod must be non-empty and --timeout a number." >&2
+        exit 1
+    fi
+
+    trap 'kubectl delete pod "$POD" -n "$NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true' EXIT
+    kubectl run "$POD" --restart=Never -n "$NS" \
+        --image {{ quote(image) }} --overrides={{ quote(overrides) }} >/dev/null
+
+    PHASE=""
+    DEADLINE=$((SECONDS + TIMEOUT))
+    while (( SECONDS < DEADLINE )); do
+        PHASE=$(kubectl get pod "$POD" -n "$NS" -o jsonpath='{.status.phase}' 2>/dev/null || true)
+        [[ "$PHASE" == "Succeeded" || "$PHASE" == "Failed" ]] && break
+        sleep 2
+    done
+    if [[ "$PHASE" != "Succeeded" && "$PHASE" != "Failed" ]]; then
+        echo "Error: pod '$POD' in '$NS' did not finish within ${TIMEOUT}s (phase '${PHASE:-unknown}')." >&2
+        kubectl describe pod "$POD" -n "$NS" 2>/dev/null | tail -n 15 >&2 || true
+        exit 1
+    fi
+
+    kubectl logs "$POD" -n "$NS"
+    RC=$(kubectl get pod "$POD" -n "$NS" \
+        -o jsonpath='{.status.containerStatuses[0].state.terminated.exitCode}' 2>/dev/null || true)
+    exit "${RC:-1}"
+
 # Internal: run one arangosh expression against the coordinator in a
 # short-lived pod and print its stdout. Root credentials come from Secret
 # `arangodb-pass` (same wiring as reset-root-password), and the image tag is
@@ -1707,8 +1755,8 @@ _arangosh-probe namespace server connect_database stack javascript:
           env:[{name:"ARANGO_PASSWORD",valueFrom:{secretKeyRef:{name:"arangodb-pass",key:"password"}}}]}],
           restartPolicy:"Never"}}')
 
-    kubectl run "$POD" --rm -i --restart=Never -n "$NS" \
-        --image "arangodb:${ARANGO_VERSION}" --overrides="$OVERRIDES"
+    just arangodb _pod-output --namespace "$NS" --pod "$POD" \
+        --image "arangodb:${ARANGO_VERSION}" --overrides "$OVERRIDES"
 
 # Internal: does one database exist on the target coordinator? The exit status
 # is the contract callers rely on: 0 = exists, 3 = definitively absent,
@@ -1797,7 +1845,7 @@ _database-has-collections namespace server database stack:
         echo "Error: database '$DB' exists but has no non-system collection — the restore brought no data." >&2
         exit 4
     fi
-    COUNT=$(grep -o "DATABASE_OK [0-9]*" <<<"$OUT" | head -n1 | awk '{print $2}')
+    COUNT=$(grep -o "DATABASE_OK [0-9]*" <<<"$OUT" | awk 'NR==1 {print $2}' || true)
     if [[ -z "$COUNT" ]]; then
         echo "Error: arangosh probe did not report a collection count. Raw output:" >&2
         printf '%s\n' "$OUT" >&2
@@ -3205,8 +3253,8 @@ _restic-snapshots-json namespace bucket secret image="restic/restic:0.17.0":
           volumeMounts:[{name:"gcs-credentials",mountPath:"/var/secret",readOnly:true}]}],
           volumes:[{name:"gcs-credentials",secret:{secretName:$secret,items:[{key:"gcsCredentials",path:"gcs-credentials"}]}}]}}')
 
-    RAW=$(kubectl run "$POD" --rm -i --restart=Never -n "$NS" \
-        --image "$IMAGE" --overrides="$OVERRIDES")
+    RAW=$(just arangodb _pod-output --namespace "$NS" --pod "$POD" \
+        --image "$IMAGE" --overrides "$OVERRIDES")
 
     # kubectl mixes banner/trailer lines ("pod ... deleted") into stdout; keep
     # only the restic --json array block.
@@ -3266,8 +3314,8 @@ _restic-ls namespace bucket secret snapshot path image="restic/restic:0.17.0":
           volumeMounts:[{name:"gcs-credentials",mountPath:"/var/secret",readOnly:true}]}],
           volumes:[{name:"gcs-credentials",secret:{secretName:$secret,items:[{key:"gcsCredentials",path:"gcs-credentials"}]}}]}}')
 
-    RAW=$(kubectl run "$POD" --rm -i --restart=Never -n "$NS" \
-        --image "$IMAGE" --overrides="$OVERRIDES")
+    RAW=$(just arangodb _pod-output --namespace "$NS" --pod "$POD" \
+        --image "$IMAGE" --overrides "$OVERRIDES")
 
     # restic ls prints a "snapshot <id> of [...]" header first and kubectl
     # mixes banner/trailer lines into stdout; keeping only lines that start

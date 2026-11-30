@@ -70,7 +70,7 @@ case "${2:-}" in
     _require-stack)
         printf '%s\n' dcr-kube1
         ;;
-    _restic-ls|_database-exists|_arangosh-probe|_database-has-collections|_reset-single-database-config)
+    _restic-ls|_database-exists|_arangosh-probe|_database-has-collections|_reset-single-database-config|_pod-output)
         exec env MOCK_INNER=1 "$REAL_JUST" "$@"
         ;;
     _restic-snapshots-json)
@@ -99,10 +99,28 @@ case "${1:-}" in
             svc) printf 'arangodb\n' ;;
             jobs) printf '{"items":[]}\n' ;;
             namespace) exit 0 ;;
+            pod)
+                # _pod-output polls the phase, then reads the exit code.
+                case "$args" in
+                    *status.phase*) printf 'Succeeded' ;;
+                    *exitCode*) printf '0' ;;
+                    *) echo "unexpected kubectl get pod: $*" >&2; exit 1 ;;
+                esac
+                ;;
             *) echo "unexpected kubectl get: $*" >&2; exit 1 ;;
         esac
         ;;
+    logs)
+        cat "$(dirname "$MOCK_CALLS")/pod-${2}.out"
+        ;;
+    delete)
+        exit 0
+        ;;
     run)
+        # _pod-output starts the pod detached; the canned output is replayed
+        # later by `kubectl logs <pod>`.
+        out="$(dirname "$MOCK_CALLS")/pod-${2}.out"
+        exec >"$out"
         case "$args" in
             *restic-ls-*)
                 if [[ "${MOCK_SNAPSHOT_HAS_PATH:-yes}" == "yes" ]]; then
@@ -328,5 +346,15 @@ rc=$?
 set -e
 [[ "$rc" -ne 0 ]] || fail "restore-database accepted a stack with noLock left on"
 grep -q 'cross-project bootstrap overlay' <<<"$out" || fail "noLock overlay not explained: $out"
+
+echo "=== 11. one-shot probe pods never attach, and are always deleted ==="
+! grep -nE 'kubectl run [^#]*(--rm|[[:space:]]-i([[:space:]]|$)|--attach|--stdin)' \
+    "$repo_root/just_modules/arangodb.justfile" \
+    || fail "a kubectl run attaches (-i/--rm): short-lived pods race the attach and lose output"
+: > "$MOCK_CALLS"
+MOCK_INNER=1 "$just_bin" arangodb _database-has-collections --namespace dev --server arangodb \
+    --database mydb --stack dcr-kube1 >/dev/null
+grep -q '^kubectl logs arangosh-probe-' "$MOCK_CALLS" || fail "probe output must come from kubectl logs"
+grep -q '^kubectl delete pod arangosh-probe-' "$MOCK_CALLS" || fail "probe pod is not deleted on exit"
 
 echo "ArangoDB single-database restore contract tests PASSED"
