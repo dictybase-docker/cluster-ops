@@ -100,6 +100,12 @@ just arangodb configure-source-secrets \
 
 ## 4. Pick a Snapshot
 
+If you do not know the source bucket name, print it from the source stack configuration. This recipe is read-only.
+
+```bash
+just arangodb source-bucket --stack <source-stack>
+```
+
 ```bash
 just arangodb list-source-snapshots --namespace prod --bucket <source-bucket>
 ```

@@ -2304,6 +2304,30 @@ source-secret-value namespace secret="dictycr" key="resticPass":
     fi
     printf '%s\n' "$value"
 
+# Print the restic bucket that a cluster's arangodb-backup stack writes to.
+# Read-only: reads arangodb-backup/Pulumi.<stack>.yaml and changes nothing.
+# Use it to find the --bucket value for import-database and list-source-snapshots.
+# Usage: just arangodb source-bucket [--stack <source-stack>]
+[arg("stack", long="stack", short="s", help="Pulumi stack of the SOURCE cluster, for example experiments (defaults to PULUMI_STACK)")]
+[group('arangodb')]
+[no-cd]
+source-bucket stack="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    STACK=$(just arangodb _require-stack --stack {{ quote(stack) }}) || exit 1
+    STACK_YAML="arangodb-backup/Pulumi.${STACK}.yaml"
+    if [[ ! -f "$STACK_YAML" ]]; then
+        echo "Error: ${STACK_YAML} not found. Pass --stack with the source cluster's stack name." >&2
+        exit 1
+    fi
+    BUCKET=$(yq -r '.config."arangodb-backup:properties".bucket // ""' "$STACK_YAML")
+    if [[ -z "$BUCKET" || "$BUCKET" == "null" ]]; then
+        echo "Error: ${STACK_YAML} has no properties.bucket value." >&2
+        exit 1
+    fi
+    printf '%s\n' "$BUCKET"
+
 # Usage: just arangodb configure-source-secrets --restic-password <pw> --gcs-project <source-id> --gcs-key-file <path> [--key-name <k>] [--secret-name <n>] [--namespace <ns>] [--stack <name>]
 [arg("restic_password", long="restic-password", short="p", help="SOURCE restic repository password (required; may differ from the dictycr one)")]
 [arg("gcs_project", long="gcs-project", short="g", help="SOURCE GCP project id that owns the source bucket (required; NOT this cluster's project)")]

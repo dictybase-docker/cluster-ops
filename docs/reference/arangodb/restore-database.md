@@ -79,7 +79,7 @@ just arangodb restore-database --namespace <ns> --database <db>
 
 ## Import From Another Project (`import-database`)
 
-Use `import-database` to copy one database from a restic bucket in another GCP project into this cluster. Create Secret `dictycr-source` first ([cross-project bootstrap](bootstrap.md#3-create-the-source-secret)).
+Use `import-database` to copy one database from a restic bucket in another GCP project into this cluster. Create Secret `dictycr-source` first ([cross-project bootstrap](bootstrap.md#3-create-the-source-secret)). To find the `--bucket` value, run `just arangodb source-bucket --stack <source-stack>`.
 
 ```bash
 just arangodb import-database --namespace <ns> --bucket <source-bucket> --database <db>

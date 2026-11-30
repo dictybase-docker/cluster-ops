@@ -68,6 +68,7 @@ just arangodb source-app-user --namespace <source-namespace>
 exit   # leave the source sub-shell
 just cluster-env --env prod --cluster <prod-cluster>
 just arangodb configure-source-secrets --restic-password '<source-restic-pass>' --gcs-project <source-project-id> --gcs-key-file <source-key.json>
+just arangodb source-bucket --stack <source-stack>                              # print <source-bucket>
 just arangodb list-source-snapshots --namespace prod --bucket <source-bucket>   # pick an id to pin
 just arangodb bootstrap-from-snapshot --namespace prod --bucket <source-bucket>
 
