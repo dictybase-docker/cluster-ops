@@ -1,8 +1,8 @@
-# Production CrowdStrike Falcon Sensor
+# CrowdStrike Falcon Sensor
 
 This guide installs the **CrowdStrike Falcon node sensor** on a kOps cluster. It uses the `falcon-sensor` Helm chart **1.37.0** from `CrowdStrike/falcon-helm`. The sensor runs as a DaemonSet with one privileged pod on each node, the control plane included.
 
-**Status**: Production procedure. Use `Pulumi.dcr-kube1.yaml` configs only.
+**Status**: Development (`Pulumi.experiments.yaml`) and production (`Pulumi.dcr-kube1.yaml`).
 
 ![Falcon Deploy Workflow](reference/falcon/falcon-deploy-workflow.png)
 
@@ -28,8 +28,8 @@ This guide installs the **CrowdStrike Falcon node sensor** on a kOps cluster. It
 For experienced users. Full details in sections below.
 
 ```bash
-# Enter cluster environment first
-just cluster-env --env prod --cluster <prod-cluster>
+# Enter cluster environment first (dev: --env dev --cluster dcr-experiments; prod: --env prod --cluster dcr-kube1)
+just cluster-env --env <env> --cluster <cluster>
 
 # 1. Export the Falcon API client (hidden prompts)
 read -rs FALCON_CLIENT_ID && export FALCON_CLIENT_ID
@@ -69,7 +69,7 @@ just falcon teardown
 
 **Everything below runs inside the cluster-env sub-shell.**
 
-- Enter it with `just cluster-env --env prod --cluster <prod-cluster>`. The sub-shell exports `PULUMI_STACK`, `PROJECT_ID`, `GOOGLE_APPLICATION_CREDENTIALS`, `PULUMI_GCP_CREDENTIALS`, and `KUBECONFIG`.
+- Enter it with `just cluster-env --env <env> --cluster <cluster>` (`dev` / `dcr-experiments` or `prod` / `dcr-kube1`). The sub-shell exports `PULUMI_STACK`, `PROJECT_ID`, `GOOGLE_APPLICATION_CREDENTIALS`, `PULUMI_GCP_CREDENTIALS`, and `KUBECONFIG`.
 - Recipes default `--stack` to `$PULUMI_STACK`, so no recipe below needs the flag.
 - Outside the sub-shell, recipes fail with `Error: no stack name`.
 - Leave the sub-shell with `exit` or Ctrl-D.
