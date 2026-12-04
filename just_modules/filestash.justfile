@@ -113,7 +113,7 @@ check stack="" namespace="":
     for role in intake public operator publisher; do
         fs_cfg_has filestash "users.$role.secretKey" || fs_die "$CFG has no keys for $role — run: just filestash create-users"
     done
-    fs_secret_exists minio-root || fs_die "Secret minio-root not found in '$NS'."
+    fs_minio_root_secret >/dev/null
     kubectl -n "$NS" get service minio >/dev/null 2>&1 || fs_die "service/minio not found in '$NS'."
     echo "filestash prerequisites ready for stack '$STACK' in namespace '$NS'."
     echo "Next: just filestash deploy"

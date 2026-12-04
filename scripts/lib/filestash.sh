@@ -64,28 +64,42 @@ fs_pct() {
 # Keys travel in the environment only, never in argv. The mc config lives in
 # a throwaway directory.
 fs_minio_run() {
-    FS_U="$(fs_pct "$1")"
-    FS_P="$(fs_pct "$2")"
+    FS_U="$1"
+    FS_P="$2"
     FS_SCRIPT="$3"
     MC_CONFIG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mc-config.XXXXXX")"
     export FS_U FS_P FS_SCRIPT MC_CONFIG_DIR
     # shellcheck disable=SC2016
     local status=0
     go run ./cmd/cluster-ops forward run --ns "$NS" --svc minio --remote-port 9000 -- \
-        bash -c 'set -euo pipefail; export MC_HOST_minio="http://${FS_U}:${FS_P}@localhost:${FORWARD_PORT}"; eval "$FS_SCRIPT"' \
+        bash -c 'set -euo pipefail; umask 077; jq -n --arg url "http://localhost:${FORWARD_PORT}" "{version:\"10\",aliases:{minio:{url:\$url,accessKey:env.FS_U,secretKey:env.FS_P,api:\"S3v4\",path:\"auto\"}}}" > "${MC_CONFIG_DIR}/config.json"; eval "$FS_SCRIPT"' \
         || status=$?
     rm -rf "$MC_CONFIG_DIR"
     unset FS_U FS_P FS_SCRIPT
     return "$status"
 }
 
+# fs_minio_root_secret prints "<secret> <userKey> <passKey>" for the cluster's
+# MinIO root Secret (minio-root with rootUser/rootPassword on dcr-kube1, or
+# minio with user/pass on experiments).
+fs_minio_root_secret() {
+    if fs_secret_exists minio-root; then
+        printf '%s\n' "minio-root rootUser rootPassword"
+    elif fs_secret_exists minio; then
+        printf '%s\n' "minio user pass"
+    else
+        fs_die "Secret minio-root (or minio) not found in '$NS'."
+    fi
+}
+
 # fs_minio_root <script> runs <script> with the MinIO root credential from
-# Secret minio-root. Only bucket and user administration uses it.
+# the cluster's MinIO root Secret. Only bucket and user administration uses it.
 fs_minio_root() {
-    local user pass
-    user=$(fs_secret_value minio-root rootUser)
-    pass=$(fs_secret_value minio-root rootPassword)
-    [[ -n "$user" && -n "$pass" ]] || fs_die "could not read rootUser/rootPassword from Secret minio-root in '$NS'."
+    local secret ukey pkey user pass
+    read -r secret ukey pkey < <(fs_minio_root_secret)
+    user=$(fs_secret_value "$secret" "$ukey")
+    pass=$(fs_secret_value "$secret" "$pkey")
+    [[ -n "$user" && -n "$pass" ]] || fs_die "could not read $ukey/$pkey from Secret $secret in '$NS'."
     fs_minio_run "$user" "$pass" "$1"
 }
 
