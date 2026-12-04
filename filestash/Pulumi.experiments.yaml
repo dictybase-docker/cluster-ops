@@ -1,3 +1,5 @@
+secretsprovider: gcpkms://projects/dcr-experiments/locations/us-central1/keyRings/dictycr/cryptoKeys/pulumi
+encryptedkey: CiQALAIOnCRrxfUxsBWj9AKrPa+B9Qr53SemkCKKUMQS8VEmU2QSSQB2302FhLqfpRNipKb8627uuU1ME33SbZmvgk1qvZ1aQYtJ8YOvT6/69PLf9M0iCPZ8kMllsACbFfCQ1gw2oeX+DtSDKHIOx4g=
 # filestash stack config for experiments (dcr-experiments, namespace dev).
 # Exposure: nginx Ingress from this project (the cluster has no Gateway
 # stack). It stays off until the route step: set ingress.hosts.0, then
@@ -5,37 +7,59 @@
 # Replace <filestash-host> before deploy; validation rejects placeholders.
 config:
   filestash:properties:
-    name: filestash
-    namespace: dev
-    applicationURL: https://<filestash-host>
-    image:
-      name: machines/filestash
-      tag: latest
-      digest: sha256:89e70f0fccc4dcce3f47e5d490ee961f912a5ffd4e30b98216e3e37e469035e2
-    secretName: filestash
-    storage:
-      size: 2Gi
-      storageClass: dictycr-balanced
-    cacheSizeLimit: 2Gi
-    s3:
-      endpoint: http://minio.dev.svc.cluster.local:9000
-      region: us-east-1
-      label: dictycr-minio
-    ingress:
-      enabled: false
-      className: nginx
-      hosts:
-        - <filestash-host>
-      tlsSecret: filestash-tls-secret
-      label:
-        name: kcert.dev/ingress
-        value: managed
+    applicationURL: https://files.dictybase.dev
     backup:
       # Recovery point target in hours. Deployment blocker: set it, then
       # deploy. `just filestash verify` fails when a copy is older.
-      maxAgeHours: 0
+      maxAgeHours: 12
+    cacheSizeLimit: 2Gi
+    image:
+      digest: sha256:89e70f0fccc4dcce3f47e5d490ee961f912a5ffd4e30b98216e3e37e469035e2
+      name: machines/filestash
+      tag: latest
+    ingress:
+      className: nginx
+      enabled: true
+      hosts:
+        - files.dictybase.dev
+      label:
+        name: kcert.dev/ingress
+        value: managed
+      tlsSecret: filestash-tls-secret
+    name: filestash
+    namespace: dev
     plugins:
       image:
+        digest: sha256:2b0e42f3bc96cf5f2c2c5a4756707f90f2b2887ef2d7eda1513ddb614b5b3f99
         name: dictybase/filestash-plugins
-        tag: <plugins-tag>
-        digest: <plugins-digest>
+        tag: 2026.12.04
+    s3:
+      endpoint: http://minio.dev.svc.cluster.local:9000
+      label: dictycr-minio
+      region: us-east-1
+    secretName: filestash
+    secrets:
+      adminPasswordHash:
+        secure: v1:r/oJwIT/K58dT2GN:ZC982f34r1E+NNOfG+eK3S8nFIrDhOWnsKJVzEhrkMxqHq61eI1obA3Sa/4zEb0BkmGkTKSobph2OC0aSEOexIqJlSUJnS1Ft5fO2w==
+      configSecret:
+        secure: v1:UBYnqedQEKSKEBYi:WmMwe4c+hkidP9bp9USNxriPER9+AVXLoH7fkUVNeGJyTDLMuggGQiWhmTFhxpPF
+    storage:
+      size: 2Gi
+      storageClass: dictycr-balanced
+    users:
+      intake:
+        accessKey: filestash-intake
+        secretKey:
+          secure: v1:5RJpGDKZHs3fa7oz:IwIWGPQuIHgpv4OuczJ82VtsazJKbUdXeOmUq8ZVGJSlXDXsO3hrRCry2C6lRcfj2mqy7Uv2VFg=
+      operator:
+        accessKey: filestash-operator
+        secretKey:
+          secure: v1:XbQp049RadSgXcXM:3/EXvXNjdoC1m0phu/uDaKHJ0qF7QJZXUhGFwJVxYw7K+mPnMcAVeqESORVRFl6vLs8D5MIZTPo=
+      public:
+        accessKey: filestash-public
+        secretKey:
+          secure: v1:tH/WbfWl0m/cDRQL:FjJ9BefpuZdgUjuSHcJhKIw38AZQ4koHsKkrEjT/Ou/kqFLs2KIYN8pXlVgGLQtdzxxn/yBIcTM=
+      publisher:
+        accessKey: filestash-publisher
+        secretKey:
+          secure: v1:+auyvcVJzNae4o8d:HSzf+yfkPjkcC1ntKn8RPL4IfE4O6tr7X0B2CnywiXtfhNw6EdwwT+M8NeN0Mq51wBLW+5wCehA=

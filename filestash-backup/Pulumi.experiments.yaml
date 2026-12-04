@@ -1,12 +1,20 @@
+secretsprovider: gcpkms://projects/dcr-experiments/locations/us-central1/keyRings/dictycr/cryptoKeys/pulumi
+encryptedkey: CiQALAIOnLXaMnpZpfdkcyDMKX3YykC00ww6U9laJ61hwOWcoHUSSQB2302FB3/JwgM/goyHZnaneieDxbHYSONRMiYLvUq/Xa1RMbZxZ8PQ1N467gvPRffJgZMngnTJywkcB8iof6wJR4TGp7GE2K8=
 # filestash-backup stack config for experiments. The secret.* values are KMS-encrypted;
 # set them with: just filestash configure-backup
 config:
-  gcp:project: dcr-experiments
   filestash-backup:properties:
-    namespace: dev
     bucket: restic-filestash-backup-dcr-experiments
-    schedule: "30 */4 * * *"
-    keepLast: 42
     keepDaily: 30
+    keepLast: 42
+    namespace: dev
+    schedule: "30 */4 * * *"
     secret:
+      gcsProject:
+        secure: v1:rJ1vun0AH2OwFnVf:SIcGPH8ncCmfQGLznVBfnwkOkl45hQ0bDZxwEkQsIA==
       name: filestash-backup-auth
+      resticPass:
+        secure: v1:4WVvepLqoWA6z0wJ:MvtMLtGy02KCfu3pW3+pwBjt8B9bYkAqzlnuOn/Yn9HeGSuBQw8m3xeZ8bZuOqnIx1juT8wCcqE=
+      serviceAccountFile:
+        secure: v1:8lR+uA0++C+EsB8D:evn/v3YlLbAo1N+FogRCqlxif+vCrSSQmdpBL/s9SwtS7wkrJ0WdYWFAjwV8v3+O56F6zQBlMscVGec6JeO1moPRm630xM1JWxKgyiVyDAo/lrCQ9z9tXSvWBcbIj9SSoL+vC4eqsk5/X3U8fGvE5Pl1W5AY
+  gcp:project: dcr-experiments
