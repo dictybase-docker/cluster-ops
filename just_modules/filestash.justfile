@@ -1028,6 +1028,11 @@ probe-admin host="":
         if [[ "$code" == 000 ]]; then
             echo "  FAIL  $method $path: no response"; failures=$((failures + 1)); return
         fi
+        # Filestash answers an unknown route with 404 {"status":"error","message":"Not Found"}.
+        # That body is no admin content, so it does not count as a leak.
+        if [[ "$code" == 404 ]] && jq -e '.status == "error" and .message == "Not Found"' "$body" >/dev/null 2>&1; then
+            return
+        fi
         if grep -q 'backoffice' "$body" || grep -q '"status"' "$body"; then
             echo "  FAIL  $method $path ($code) reached admin content"; failures=$((failures + 1)); return
         fi

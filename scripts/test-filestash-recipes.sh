@@ -69,6 +69,7 @@ case "$url" in
         : > "${out:-/dev/null}"
         if [[ "${STUB_ADMIN_LEAK:-}" == "$url" ]]; then printf '<script src="router_backoffice.js">' > "$out"; printf '200 '
         elif [[ "${STUB_ADMIN_JSON_LEAK:-}" == "$url" ]]; then printf '{"status":"error","message":"Not Authorized"}' > "$out"; printf '401 '
+        elif [[ "${STUB_ADMIN_NOTFOUND:-}" == "$url" ]]; then printf '{"status":"error","message":"Not Found"}' > "$out"; printf '404 '
         elif [[ "${STUB_ADMIN_NOREDIRECT:-}" == "$url" ]]; then printf '200 '
         elif [[ "${STUB_ADMIN_DOWN:-0}" == 1 ]]; then exit 7
         else printf '302 https://files.test/'; fi
@@ -846,6 +847,7 @@ echo '  test_probe_public: PASS'
 run_recipe "$just_bin" filestash probe-admin --host files.test | rg -q 'no admin path variant'
 [[ "$(rg -c '^curl .*https://files.test' "$log_file")" == "$(rg -c '^curl .*--path-as-is.*https://files.test' "$log_file")" ]]
 rg -qF 'https://files.test/%61dmin' "$log_file"
+run_recipe env "STUB_ADMIN_NOTFOUND=https://files.test/Admin" "$just_bin" filestash probe-admin --host files.test | rg -q 'no admin path variant'
 echo '  test_probe_admin_uses_path_as_is: PASS'
 expect_failure 'reached admin content' env "STUB_ADMIN_LEAK=https://files.test/%61dmin" "$just_bin" filestash probe-admin --host files.test
 rg -qF 'https://files.test/%61dmin/api/session' "$log_file"
