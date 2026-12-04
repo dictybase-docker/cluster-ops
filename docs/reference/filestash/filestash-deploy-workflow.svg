@@ -8,9 +8,9 @@
   </g>
   <g transform="translate(16 120)">
     <rect width="472" height="92" rx="10" fill="#e0f2fe" stroke="#0369a1" stroke-width="2"/>
-    <text x="16" y="30" font-family="Helvetica, Arial, sans-serif" font-size="25" font-weight="bold" fill="#111827">1. Scaffold the stacks</text>
-    <text x="16" y="56" font-family="Menlo, Courier, monospace" font-size="21" fill="#374151">just gcp-pulumi</text>
-    <text x="16" y="79" font-family="Menlo, Courier, monospace" font-size="21" fill="#374151">scaffold-filestash-stack</text>
+    <text x="16" y="30" font-family="Helvetica, Arial, sans-serif" font-size="24" font-weight="bold" fill="#111827">1. Initialize or scaffold stacks</text>
+    <text x="16" y="56" font-family="Menlo, Courier, monospace" font-size="18" fill="#374151">new-stack: filestash, filestash-backup</text>
+    <text x="16" y="79" font-family="Menlo, Courier, monospace" font-size="20" fill="#374151">or scaffold-filestash-stack</text>
   </g>
   <path d="M252 214 V226" fill="none" stroke="#64748b" stroke-width="2"/>
   <path d="M247 225 h10 l-5 8 Z" fill="#64748b"/>
@@ -62,54 +62,53 @@
   <path d="M247 867 h10 l-5 8 Z" fill="#64748b"/>
   <g transform="translate(16 876)">
     <rect width="472" height="69" rx="10" fill="#e0f2fe" stroke="#0369a1" stroke-width="2"/>
-    <text x="16" y="30" font-family="Helvetica, Arial, sans-serif" font-size="25" font-weight="bold" fill="#111827">8. Admin console, SMTP, links</text>
-    <text x="16" y="56" font-family="Menlo, Courier, monospace" font-size="21" fill="#374151">login-keys / admin</text>
+    <text x="16" y="30" font-family="Helvetica, Arial, sans-serif" font-size="25" font-weight="bold" fill="#111827">8. Turn on the public route</text>
+    <text x="16" y="56" font-family="Menlo, Courier, monospace" font-size="21" fill="#374151">route + DNS + probe-admin</text>
   </g>
   <path d="M252 947 V959" fill="none" stroke="#64748b" stroke-width="2"/>
   <path d="M247 958 h10 l-5 8 Z" fill="#64748b"/>
   <g transform="translate(16 967)">
     <rect width="472" height="69" rx="10" fill="#e0f2fe" stroke="#0369a1" stroke-width="2"/>
-    <text x="16" y="30" font-family="Helvetica, Arial, sans-serif" font-size="25" font-weight="bold" fill="#111827">9. Make downloads public</text>
-    <text x="16" y="56" font-family="Menlo, Courier, monospace" font-size="21" fill="#374151">just filestash publish-bucket</text>
+    <text x="16" y="30" font-family="Helvetica, Arial, sans-serif" font-size="25" font-weight="bold" fill="#111827">9. Admin console, SMTP, links</text>
+    <text x="16" y="56" font-family="Menlo, Courier, monospace" font-size="21" fill="#374151">admin / login-keys</text>
   </g>
   <path d="M490 1001 H520 V154 H544" fill="none" stroke="#64748b" stroke-width="2"/>
   <path d="M543 149 v10 l8 -5 Z" fill="#64748b"/>
   <g transform="translate(552 120)">
     <rect width="472" height="69" rx="10" fill="#e0f2fe" stroke="#0369a1" stroke-width="2"/>
-    <text x="16" y="30" font-family="Helvetica, Arial, sans-serif" font-size="25" font-weight="bold" fill="#111827">10. Publish files</text>
-    <text x="16" y="56" font-family="Menlo, Courier, monospace" font-size="21" fill="#374151">just filestash publish</text>
+    <text x="16" y="30" font-family="Helvetica, Arial, sans-serif" font-size="25" font-weight="bold" fill="#111827">10. Make downloads public</text>
+    <text x="16" y="56" font-family="Menlo, Courier, monospace" font-size="21" fill="#374151">just filestash publish-bucket</text>
   </g>
   <path d="M788 191 V203" fill="none" stroke="#64748b" stroke-width="2"/>
   <path d="M783 202 h10 l-5 8 Z" fill="#64748b"/>
   <g transform="translate(552 211)">
+    <rect width="472" height="69" rx="10" fill="#e0f2fe" stroke="#0369a1" stroke-width="2"/>
+    <text x="16" y="30" font-family="Helvetica, Arial, sans-serif" font-size="25" font-weight="bold" fill="#111827">11. Publish files</text>
+    <text x="16" y="56" font-family="Menlo, Courier, monospace" font-size="21" fill="#374151">publish / probe-public</text>
+  </g>
+  <path d="M788 282 V294" fill="none" stroke="#64748b" stroke-width="2"/>
+  <path d="M783 293 h10 l-5 8 Z" fill="#64748b"/>
+  <g transform="translate(552 302)">
     <rect width="472" height="94" rx="10" fill="#f3f4f6" stroke="#0369a1" stroke-width="2"/>
-    <text x="16" y="30" font-family="Helvetica, Arial, sans-serif" font-size="25" font-weight="bold" fill="#111827">11. Remove a published file</text>
+    <text x="16" y="30" font-family="Helvetica, Arial, sans-serif" font-size="25" font-weight="bold" fill="#111827">12. Remove a published file</text>
     <text x="16" y="55" font-family="Helvetica, Arial, sans-serif" font-size="25" font-weight="bold" fill="#111827">(optional)</text>
     <text x="16" y="81" font-family="Menlo, Courier, monospace" font-size="21" fill="#374151">just filestash unpublish-file</text>
-  </g>
-  <path d="M788 307 V319" fill="none" stroke="#64748b" stroke-width="2"/>
-  <path d="M783 318 h10 l-5 8 Z" fill="#64748b"/>
-  <g transform="translate(552 327)">
-    <rect width="472" height="69" rx="10" fill="#e0f2fe" stroke="#0369a1" stroke-width="2"/>
-    <text x="16" y="30" font-family="Helvetica, Arial, sans-serif" font-size="25" font-weight="bold" fill="#111827">12. Run the isolation tests</text>
-    <text x="16" y="56" font-family="Menlo, Courier, monospace" font-size="21" fill="#374151">through just filestash admin</text>
   </g>
   <path d="M788 398 V410" fill="none" stroke="#64748b" stroke-width="2"/>
   <path d="M783 409 h10 l-5 8 Z" fill="#64748b"/>
   <g transform="translate(552 418)">
     <rect width="472" height="69" rx="10" fill="#e0f2fe" stroke="#0369a1" stroke-width="2"/>
-    <text x="16" y="30" font-family="Helvetica, Arial, sans-serif" font-size="25" font-weight="bold" fill="#111827">13. Do a restore test</text>
-    <text x="16" y="56" font-family="Menlo, Courier, monospace" font-size="21" fill="#374151">restore-state / restore-cleanup</text>
+    <text x="16" y="30" font-family="Helvetica, Arial, sans-serif" font-size="25" font-weight="bold" fill="#111827">13. Run the isolation tests</text>
+    <text x="16" y="56" font-family="Menlo, Courier, monospace" font-size="21" fill="#374151">at https://&lt;filestash-host&gt;/</text>
   </g>
   <path d="M788 489 V501" fill="none" stroke="#64748b" stroke-width="2"/>
   <path d="M783 500 h10 l-5 8 Z" fill="#64748b"/>
   <g transform="translate(552 509)">
-    <rect width="472" height="92" rx="10" fill="#e0f2fe" stroke="#0369a1" stroke-width="2"/>
-    <text x="16" y="30" font-family="Helvetica, Arial, sans-serif" font-size="25" font-weight="bold" fill="#111827">14. Turn on the public route</text>
-    <text x="16" y="56" font-family="Menlo, Courier, monospace" font-size="21" fill="#374151">route per cluster +</text>
-    <text x="16" y="79" font-family="Menlo, Courier, monospace" font-size="21" fill="#374151">probe-admin / probe-public</text>
+    <rect width="472" height="69" rx="10" fill="#e0f2fe" stroke="#0369a1" stroke-width="2"/>
+    <text x="16" y="30" font-family="Helvetica, Arial, sans-serif" font-size="25" font-weight="bold" fill="#111827">14. Do a restore test</text>
+    <text x="16" y="56" font-family="Menlo, Courier, monospace" font-size="21" fill="#374151">restore-state / restore-cleanup</text>
   </g>
-  <path d="M788 603 V615" fill="none" stroke="#64748b" stroke-width="2"/>
+  <path d="M788 580 V615" fill="none" stroke="#64748b" stroke-width="2"/>
   <path d="M783 614 h10 l-5 8 Z" fill="#64748b"/>
   <g transform="translate(552 623)">
     <rect width="472" height="94" rx="10" fill="#f3f4f6" stroke="#0369a1" stroke-width="2"/>

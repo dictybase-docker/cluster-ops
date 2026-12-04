@@ -8,6 +8,8 @@ Back to: [Filestash Deploy Guide](../../filestash-deploy.md)
 - [Stack Keys](#stack-keys)
 - [Stack Values to Set](#stack-values-to-set)
 - [State Disk Size](#state-disk-size)
+- [Initialize or Scaffold the Stacks](#initialize-or-scaffold-the-stacks)
+- [just gcp-pulumi new-stack](#just-gcp-pulumi-new-stack)
 - [just gcp-pulumi scaffold-filestash-stack](#just-gcp-pulumi-scaffold-filestash-stack)
 - [just filestash create-secret](#just-filestash-create-secret)
 - [just filestash check](#just-filestash-check)
@@ -66,6 +68,9 @@ Then it reports invalid values, for example
 
 Set each value with
 `just gcp-pulumi set-config --folder <folder> --key properties.<key> --value <value>`.
+If the backend stack is not in GCS, run `just gcp-pulumi new-stack --folder filestash` first.
+Without the backend stack, `set-config` fails with
+`error: no stack named '<stack>' found`.
 Commit the stack file after each change.
 
 | Folder and key | Committed value | Set it to | When |
@@ -86,22 +91,67 @@ route on, a placeholder host stops the deploy. On a new cluster,
 
 ## State Disk Size
 
-The stack file sets `storage.size`. The code has no default. The values are `5Gi` on `dcr-kube1` and `2Gi` on `experiments`. MinIO holds the uploaded and published files, not this PVC. The PVC holds the plugin ZIP files (about 100 MB without `office`), the SQLite files, and the logs. `verify` fails above 80% use. Grow the PVC with `just filestash resize-state --size <quantity>`. A PVC cannot shrink.
+The stack file sets `storage.size`. The code has no default. The values are `5Gi` on `dcr-kube1` and `2Gi` on `experiments`. MinIO holds the uploaded and published files, not this PVC. The PVC holds the plugin ZIP files (approximately 100 MB without `office`), the SQLite files, and the logs.
+
+`verify` fails when the PVC is more than 80% full. To increase the PVC size, run `just filestash resize-state --size <quantity>`. A PVC cannot decrease in size.
+
+## Initialize or Scaffold the Stacks
+
+A Pulumi stack has two parts:
+
+- **Stack configuration files in Git:** `filestash/Pulumi.<stack>.yaml` and `filestash-backup/Pulumi.<stack>.yaml`. They hold the keys and KMS-encrypted values for the cluster.
+- **Backend stacks in GCS:** state records in `gs://pulumi-state-<project-id>` (from `pulumi_state` in `config/clusters/<cluster>.yaml`).
+
+`just gcp-pulumi set-config` selects the backend stack before it writes a key. If the stack file is in Git but the backend stack is not in GCS, `set-config` fails with `error: no stack named '<stack>' found`.
+
+Select the recipe for your cluster from this table:
+
+| Cluster | Stack files in Git | Recipe to run |
+|---|---|---|
+| `experiments`, `dcr-kube1` | Committed in `filestash/` and `filestash-backup/` | `just gcp-pulumi new-stack --folder filestash` and `just gcp-pulumi new-stack --folder filestash-backup` |
+| New cluster | None | `just gcp-pulumi scaffold-filestash-stack --state-size <quantity> --host <filestash-host>` |
+
+Do not run `scaffold-filestash-stack` to initialize backend stacks on `experiments` or `dcr-kube1`. When a stack file has a `config:` block, `scaffold-filestash-stack` keeps the file and stops. It does not run `pulumi stack init`.
+
+## just gcp-pulumi new-stack
+
+### What It Does
+
+Initializes a Pulumi stack in the GCS backend for a project folder that has `Pulumi.<stack>.yaml` in Git. The recipe keeps all keys in the file. Run it for the two projects on `experiments` and `dcr-kube1` before `set-config`:
+
+```bash
+just gcp-pulumi new-stack --folder filestash
+just gcp-pulumi new-stack --folder filestash-backup
+```
+
+### Behavior
+
+1. Resolves the stack name from `--stack`, or from `$PULUMI_STACK` in the `cluster-env` shell (or `dev`).
+2. Reads the GCS backend URL (`pulumi_state`) and KMS secrets provider (`kms_secrets_provider`) from the entry in `config/clusters/<cluster>.yaml` with the same `stack`. If the stack is not in the cluster registry, the recipe uses `PULUMI_BACKEND_URL` and `PULUMI_SECRET_PROVIDER`.
+3. Creates the stack in the GCS backend with the KMS secrets provider. If the stack is in the backend, the recipe selects it.
+4. Keeps all keys in `Pulumi.<stack>.yaml`. You can safely run `new-stack` again on an initialized stack. The recipe prints `stack <stack> ready in <folder>`.
+
+### Flags
+
+| Flag | Required | Default | Notes |
+|---|---|---|---|
+| `--folder` (`-f`) | Yes | none | Pulumi project folder: `filestash` or `filestash-backup`. |
+| `--stack` (`-s`) | No | `$PULUMI_STACK` (or `dev`) | The recipe reads the entry with the same `stack` in `config/clusters/`. If there is no entry, it uses `PULUMI_BACKEND_URL` and `PULUMI_SECRET_PROVIDER`. |
 
 ## just gcp-pulumi scaffold-filestash-stack
 
 ### What It Does
 
-Writes `filestash/Pulumi.<stack>.yaml` and `filestash-backup/Pulumi.<stack>.yaml` from `config/templates/filestash-stack.yaml.tmpl`, `config/templates/filestash-backup-stack.yaml.tmpl`, and the cluster registry, and initializes both stacks with the registry KMS secrets provider.
+Writes `filestash/Pulumi.<stack>.yaml` and `filestash-backup/Pulumi.<stack>.yaml` from `config/templates/filestash-stack.yaml.tmpl`, `config/templates/filestash-backup-stack.yaml.tmpl`, and the cluster registry. It also initializes the two stacks with the registry KMS secrets provider. Use it only for a new cluster that has no committed stack files.
 
 ### Behavior
 
 1. Resolves the stack, and fails without `--state-size`.
 2. Reads `namespace`, `kms_secrets_provider`, and `gcp_project` from the registry entry with the same `stack`.
-3. Keeps a stack file when it has a `config:` block already.
-4. Writes `ingress.enabled: false` on every cluster. It prints the public route mode: a Gateway route when `gateway/Pulumi.<stack>.yaml` exists, else the nginx Ingress, which the route step turns on.
+3. Examines each stack file for a `config:` block. If a file has a `config:` block, the recipe keeps the file and does not run `pulumi stack init` for it.
+4. Writes `ingress.enabled: false` on each cluster. It prints the public route mode: a Gateway route if the repository has `gateway/Pulumi.<stack>.yaml`, or the nginx Ingress. The route step sets the route to ON.
 5. Writes the backup bucket `restic-filestash-backup-<gcp_project>`.
-6. Runs `pulumi stack init` with the KMS provider for each new file.
+6. Runs `pulumi stack init` with the KMS provider for each new file that the recipe writes. Step 3 keeps committed files and does not initialize their stacks. To initialize backend stacks on `experiments` and `dcr-kube1`, run [`just gcp-pulumi new-stack`](#just-gcp-pulumi-new-stack).
 
 ### Flags
 
@@ -142,10 +192,10 @@ Read-only preflight. `deploy` runs it first.
 
 ### Behavior
 
-1. Checks that the namespace exists.
-2. Checks that the stack file has `secrets.adminPasswordHash` and `secrets.configSecret`. If not, it prints `run: just filestash create-secret`.
-3. Checks that the stack file has the secret key of each of the four roles. If not, it prints `run: just filestash create-users`.
-4. Checks that Secret `minio-root` and Service `minio` exist in the namespace.
+1. Makes sure that the namespace is in the cluster.
+2. Makes sure that the stack file has `secrets.adminPasswordHash` and `secrets.configSecret`. If not, it prints `run: just filestash create-secret`.
+3. Makes sure that the stack file has the secret key of each of the four roles. If not, it prints `run: just filestash create-users`.
+4. Makes sure that Secret `minio-root` and Service `minio` are in the namespace.
 
 ### Flags
 

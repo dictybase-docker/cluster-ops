@@ -39,7 +39,7 @@ The collaborator cannot see the files after the upload. Staff confirm the
 upload for the collaborator.
 
 1. Get the operator keys with `just filestash login-keys --role operator`.
-2. Run `just filestash admin`. Open `http://localhost:8334/` and log in as `filestash-operator`.
+2. Open `https://<filestash-host>/` and log in as `filestash-operator`.
 3. Open `/uploads/<collaborator>/` and check the files.
 4. Reply to the collaborator with the list of files that arrived.
 

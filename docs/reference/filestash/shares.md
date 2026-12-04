@@ -15,8 +15,10 @@ Back to: [Filestash Deploy Guide](../../filestash-deploy.md)
 
 Open the admin console with [`just filestash admin`](#just-filestash-admin), then go to `http://localhost:8334/admin`. Log in with the admin password from `create-secret`. The internet cannot reach `/admin`. Refer to [Admin access and route](admin-access.md).
 
-The same port-forward serves the file manager at `http://localhost:8334/`.
-Staff log in to it with the MinIO keys of one role. Print the keys with
+The port-forward serves only `/admin`. Filestash rejects every other path when
+the host is not `applicationURL`. Staff use the file manager at
+`https://<filestash-host>/`, after the public route is ON. Staff log in to it
+with the MinIO keys of one role. Print the keys with
 [`just filestash login-keys --role <role>`](users-and-policies.md#just-filestash-login-keys).
 The role decides the upper limit of each link that staff make in that session.
 
@@ -30,14 +32,14 @@ The role decides the upper limit of each link that staff make in that session.
 
 ### What It Does
 
-Opens a port-forward to Service `filestash` for the admin console and the file manager. The recipe makes no change.
+Opens a port-forward to Service `filestash` for the admin console. The recipe makes no change.
 
 ### Behavior
 
 1. Reads the namespace from the stack file. A `--namespace` that differs from the stack file stops the recipe.
 2. Stops when `--port` is not a number.
 3. Forwards local port `--port` to port 8334 of Service `filestash`.
-4. Prints `http://localhost:<port>/admin` (admin console) and `http://localhost:<port>/` (file manager).
+4. Prints `http://localhost:<port>/admin` (admin console).
 5. Keeps the port-forward open until you press Ctrl-C. The port-forward stops when the recipe exits.
 
 Use a different `--port` when port 8334 is not free on the operator host.

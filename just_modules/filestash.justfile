@@ -280,10 +280,12 @@ deploy stack="" namespace="" timeout="300s":
     go run ./cmd/cluster-ops stack up --folder filestash --stack "$STACK"
     kubectl -n "$NS" rollout status deployment/filestash --timeout={{ quote(timeout) }}
     echo "Filestash deployed in '$NS'."
-    echo "Next: just filestash admin"
+    echo "Next: just filestash configure-backup (first rollout), or just filestash probe-admin --host <filestash-host> (route ON)"
 
 # Open the admin console through a port-forward. The internet cannot reach
 # /admin: the Gateway route and the admin-block Ingress redirect it.
+# Only /admin works here: Filestash rejects other paths whose host is not
+# applicationURL, so the file manager and share links need the public host.
 # Usage: just filestash admin [--stack <name>] [--port <local-port>]
 [arg("stack", long="stack", short="s", help="Pulumi stack name (defaults to PULUMI_STACK)")]
 [arg("namespace", long="namespace", short="n", help="Namespace (defaults to properties.namespace of the stack file)")]
@@ -301,7 +303,8 @@ admin stack="" namespace="" port="8334":
     kubectl -n "$NS" port-forward svc/filestash "$PORT:8334" &
     pf=$!
     trap 'kill "$pf" 2>/dev/null || true' EXIT
-    echo "Admin console: http://localhost:$PORT/admin  (file manager: http://localhost:$PORT/)"
+    echo "Admin console: http://localhost:$PORT/admin"
+    echo "File manager and share links: $(fs_prop applicationURL)/ (needs the public route ON)"
     echo "Press Ctrl-C to close the port-forward."
     wait "$pf"
 

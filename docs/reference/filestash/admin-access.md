@@ -15,12 +15,13 @@ Back to: [Filestash Deploy Guide](../../filestash-deploy.md)
 - Set `ADMIN_PASSWORD` before the route exists, so no visitor can do the first-run setup.
 - A password alone is not enough. The internet must not reach `/admin` or `/admin/api/*`.
 - Staff use the admin console only through `just filestash admin`.
+- The port-forward serves only `/admin`. Filestash compares the request host with `applicationURL` and rejects other hosts on every other path. User logins, links, and share pages work only at `https://<filestash-host>/`.
 - If `probe-admin` fails, turn the route off and report the variant.
 - The browser shell `/admin/tty/` stays off (`features.server.console_enable=false`). `verify` checks it.
 
 ## Gateway Clusters
 
-The `filestash` route in `gateway/Pulumi.<stack>.yaml` has `blockedPathPrefixes: [/admin]`. Each blocked prefix gets a rule with a `RequestRedirect` to `/` (HTTP 302) and no backend. Gateway API selects the longest prefix, so `/admin` and every path under it never reach Filestash. The route is `enabled: false` until [Turn On the Public Route](../../filestash-deploy.md#14-turn-on-the-public-route).
+The `filestash` route in `gateway/Pulumi.<stack>.yaml` has `blockedPathPrefixes: [/admin]`. Each blocked prefix gets a rule with a `RequestRedirect` to `/` (HTTP 302) and no backend. Gateway API selects the longest prefix, so `/admin` and every path under it never reach Filestash. The route is `enabled: false` until [Turn On the Public Route](../../filestash-deploy.md#8-turn-on-the-public-route).
 
 | Key | Value |
 |---|---|
@@ -35,16 +36,17 @@ Set `ingress.hosts.0` and `ingress.enabled` in the `filestash` stack at the rout
 
 ## DNS Sequence
 
-1. Deploy with the route off. Do the [isolation tests](first-run.md#isolation-tests) through `just filestash admin`. Then do the [restore test](backup-restore.md#test-restore).
-2. Turn the route on for the cluster:
+1. Deploy with the route off. Set up the state backup.
+2. Set the route to ON for the cluster:
    - Gateway clusters: set `routes.filestash.hosts.0` and `routes.filestash.enabled` in the `gateway` stack, then run `just gateway deploy`.
    - Ingress clusters: set `ingress.hosts.0` and `ingress.enabled` in the `filestash` stack, then run `just filestash deploy`.
 3. Commit the stack file that changed.
 4. Add the DNS `A` record. The certificate issuer makes the TLS Secret after the record resolves.
 5. From a host outside the cluster, run `just filestash probe-admin --host <filestash-host>`.
-6. From the same host, run `just filestash probe-public --host <minio-host> --key <dataset>/<file>`. Refer to [just filestash probe-public](operations.md#just-filestash-probe-public).
+6. Make the links and publish a test file. Then, from the same host, run `just filestash probe-public --host <minio-host> --key <dataset>/<file>`. Refer to [just filestash probe-public](operations.md#just-filestash-probe-public).
+7. Do the [isolation tests](first-run.md#isolation-tests) at `https://<filestash-host>/`. Then do the [restore test](backup-restore.md#test-restore).
 
-If a probe fails, set the `enabled` key back to `false` and deploy again.
+If a probe or an isolation test fails, set the `enabled` key back to `false` and deploy again.
 
 ## just filestash probe-admin
 
@@ -64,7 +66,7 @@ Checks from outside the cluster that no admin path variant reaches the admin con
 | `/Admin`, `//admin`, `/./admin`, `/x/../admin` | No admin content. |
 | `/%61dmin`, `/%61dmin/api/session`, `/admin%2Fapi/config`, `/admin%2Fapi/session` | A 3xx or 4xx, and no admin content. |
 
-Every path fails on no response, on the admin page marker `backoffice`, or on any JSON body with `"status"` (any status code).
+Every path fails on no response, on the admin page marker `backoffice`, or on any JSON body with `"status"` (any status code). One exception passes: a 404 with the Filestash error `{"status":"error","message":"Not Found"}`. Filestash sends that error for an unknown route, for example `/Admin`, so it is not admin content.
 
 ### Flags
 
