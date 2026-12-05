@@ -43,9 +43,9 @@ Each step names the recipe. The guide section with the same recipe has the comma
 5. `deploy`.
 6. `configure-backup`, `deploy-backup`, `backup-now`. Then commit `filestash-backup/Pulumi.experiments.yaml`.
 7. Set `ingress.hosts.0` to the real host and `ingress.enabled` to `true`. Run `deploy` and commit the stack file. Add the DNS record. Then run `probe-admin` from outside the cluster.
-8. Run `admin` and set SMTP at `http://localhost:8334/admin`. Then log in at `https://<filestash-host>/` with the `login-keys` keys. Make the public link as `filestash-public`.
-9. `publish-bucket`, then one `publish` of a test file. Run `probe-public` with the key of the test file from outside the cluster.
-10. The [isolation tests](#isolation-tests), at `https://<filestash-host>/`.
+8. Run `admin` and set SMTP at `http://localhost:8334/admin`.
+9. Run `publish-bucket`.
+10. Follow [Filestash Sharing and File Management](../../filestash-sharing.md) to make the public link, make test upload links (Alice and Bob), upload a test file, and `publish` it. Run `probe-public` with the key of the test file from outside the cluster. Complete the [isolation tests](#isolation-tests) and run `audit-shares`.
 11. `restore-state --target-namespace filestash-restore-test`, then `restore-cleanup --target-namespace filestash-restore-test`.
 12. `verify`.
 
@@ -58,7 +58,7 @@ Do the same steps, with these changes:
 - Step 6: `configure-backup` uses `credentials/dcr-kube1/sa-manager.json`.
 - Step 7: the Ingress stays off (`ingress.enabled: false`).
 - Step 7: set `routes.filestash.hosts.0` and `routes.filestash.enabled` in the `gateway` stack. Then run `just gateway deploy` and commit `gateway/Pulumi.dcr-kube1.yaml`.
-- Step 9: the `probe-public` host is `storage.dictycr.org`.
+- Step 10: the `probe-public` host is `storage.dictycr.org`.
 
 ## Isolation Tests
 
@@ -66,14 +66,12 @@ Do these tests on each cluster, after `probe-admin` passes. The
 [design test table](../../plans/2026-11-17-filestash-design.md#11-tests-release-blockers)
 gives each test and its expected result. A failed test is a release blocker.
 
-1. Get the intake keys with `just filestash login-keys --role intake`.
-2. Open `https://<filestash-host>/` and log in as `filestash-intake`.
-3. Make one upload link on `/uploads/alice/` for the Alice address. Give it an expiry date.
-4. Make one upload link on `/uploads/bob/` for the Bob address. Give it an expiry date.
-5. Open each link at `https://<filestash-host>/s/<id>`.
-6. Do each test in the "Isolation tests" table of the design. Record each result.
-7. Do the tests of the public link that use the Filestash link only. `probe-public` does the direct URL tests.
-8. Delete the two test links. Then run `just filestash audit-shares`.
+1. Follow [Filestash Sharing and File Management](../../filestash-sharing.md#create-an-upload-link-for-a-collaborator) to make one upload link on `/uploads/alice/` for the Alice address with an expiry date.
+2. Make one upload link on `/uploads/bob/` for the Bob address with an expiry date.
+3. Open each link at `https://<filestash-host>/s/<id>`.
+4. Do each test in the "Isolation tests" table of the design. Record each result.
+5. Do the tests of the public link that use the Filestash link only. `probe-public` does the direct URL tests.
+6. Delete the two test links. Then run `just filestash audit-shares`.
 
 When a test fails, set the route to OFF and deploy again. Record the result
 and ask for a security review.

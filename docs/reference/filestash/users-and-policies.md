@@ -30,14 +30,16 @@ The policy files are in `filestash/policies/`. No Filestash path uses the MinIO 
 
 | User | Policy | Used for |
 |---|---|---|
-| `filestash-intake` | `PutObject` on `uploads/*`, `ListBucket` on `uploads` | Staff log in with it to make upload links. |
+| `filestash-intake` | `PutObject` on `uploads/*`, `ListBucket` on `uploads`, `GetObject` on folder markers `uploads/*/` only | Staff log in with it to make upload links. |
 | `filestash-public` | `GetObject` on `downloads/*`, `ListBucket` on `downloads` | Staff log in with it to make the public link. |
 | `filestash-operator` | `GetObject`, `DeleteObject` on `uploads/*`, `GetObject` on `downloads/*`, `ListBucket` on both | Review and delete uploads. No write to `downloads`. |
 | `filestash-publisher` | `GetObject` on `uploads/*`, `GetObject`, `PutObject`, `DeleteObject` on `downloads/*`, `ListBucket` on both | The `publish` and `unpublish-file` recipes only. Never a Filestash login. |
 
 A share link stores the session of the staff member who made it, with that MinIO key. The policy of that key is the upper limit of the link. Never make a link in a `filestash-operator` session.
 
-**Do not add `s3:GetObject` to `filestash-intake`** without a security review and project approval. With that permission, the link flags become the only read control on `uploads`.
+**Do not widen `s3:GetObject` for `filestash-intake`** without a security review and project approval. With read access to files, the link flags become the only read control on `uploads`.
+
+The intake policy allows `GetObject` on `uploads/*/` only. That resource matches only folder markers, which are empty objects with a key that ends in `/`. Filestash reads the folder marker before it saves a share on a folder. Without this permission, **Share** on `uploads/<collaborator>/` fails with HTTP 500. The intake key still cannot read an uploaded file. The project approved this exception on 2026-12-05.
 
 ## Where Each Key Is
 
@@ -161,7 +163,7 @@ Removes every anonymous permission from `downloads`. Each direct file URL then r
 
 After this recipe, the `verify` bucket policy check fails, because the live policy differs from the policy file. Run `publish-bucket` to make the files public again.
 
-The Filestash public link reads with the `filestash-public` key, not with anonymous access. To stop that link, delete it. Refer to [Revocation](shares.md#revocation).
+The Filestash public link reads with the `filestash-public` key, not with anonymous access. To stop that link, delete it. Refer to [Revoke and Audit Links](../../filestash-sharing.md#revoke-and-audit-links).
 
 ### Flags
 

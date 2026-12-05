@@ -8,6 +8,8 @@ Back to: [Filestash Deploy Guide](../../filestash-deploy.md)
 - [Gateway Clusters](#gateway-clusters)
 - [Ingress Clusters](#ingress-clusters)
 - [DNS Sequence](#dns-sequence)
+- [just filestash admin](#just-filestash-admin)
+- [SMTP](#smtp)
 - [just filestash probe-admin](#just-filestash-probe-admin)
 
 ## Rules
@@ -47,6 +49,34 @@ Set `ingress.hosts.0` and `ingress.enabled` in the `filestash` stack at the rout
 7. Do the [isolation tests](first-run.md#isolation-tests) at `https://<filestash-host>/`. Then do the [restore test](backup-restore.md#test-restore).
 
 If a probe or an isolation test fails, set the `enabled` key back to `false` and deploy again.
+
+## just filestash admin
+
+### What It Does
+
+Opens a port-forward to Service `filestash` for the admin console. The recipe makes no change.
+
+### Behavior
+
+1. Reads the namespace from the stack file. A `--namespace` that differs from the stack file stops the recipe.
+2. Stops when `--port` is not a number.
+3. Forwards local port `--port` to port 8334 of Service `filestash`.
+4. Prints `http://localhost:<port>/admin` (admin console) and the public file manager URL.
+5. Keeps the port-forward open until you press Ctrl-C. The port-forward stops when the recipe exits.
+
+Use a different `--port` when port 8334 is not free on the operator host.
+
+### Flags
+
+| Flag | Required | Default | Notes |
+|---|---|---|---|
+| `--port` | No | `8334` | The local port. Digits only. |
+| `--stack` | No | `$PULUMI_STACK` | |
+| `--namespace` | No | `properties.namespace` | A value that differs from the stack file stops the recipe. |
+
+## SMTP
+
+An upload link with an email list sends a six-character code by email. Without SMTP, the link fails with `Couldn't send email`. Open `http://localhost:8334/admin` through `just filestash admin` and set the `email` fields (server, port `587`, username, password, and from). For Mailgun, use an SMTP credential password, not the API key. Filestash encrypts the password in `config.json` with `CONFIG_SECRET`. Do not put SMTP values in Git.
 
 ## just filestash probe-admin
 

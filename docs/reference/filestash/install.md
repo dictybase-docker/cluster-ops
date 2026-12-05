@@ -29,7 +29,7 @@ The stack creates these resources in `properties.namespace`. Each has the label 
 | Secret | `filestash-users` | `<role>AccessKey`, `<role>SecretKey` for the four roles, from the encrypted stack values. |
 | Ingress | `filestash`, `filestash-admin-block` | Only when `ingress.enabled` is `true`. |
 
-The `seed` init container copies `filestash-seed` to `config/config.json` only when that file does not exist. After the first start, the admin console owns `config.json`. The seed has one S3 connection with pinned `type`, `label`, `endpoint`, and `region`, and no keys. A login form with a changed endpoint fails. The seed also sets `features.server.console_enable=false`, `features.search.explore_timeout=5`, and `log.telemetry=false`.
+The `seed` init container copies `filestash-seed` to `config/config.json` only when that file does not exist. After the first start, the admin console owns `config.json`. The seed has one S3 connection with pinned `type`, `label`, `endpoint`, and `region`, and no keys. A login form with a changed endpoint fails. The seed also sets `general.force_ssl=true` (`https://` share links), `features.server.console_enable=false`, `features.search.explore_timeout=5`, and `log.telemetry=false`.
 
 `/app/data/cache` is an `emptyDir` with the limit `cacheSizeLimit`.
 
@@ -40,7 +40,7 @@ Key prefix: `filestash:properties`.
 | Key | Required | Default | Notes |
 |---|---|---|---|
 | `namespace` | Yes | none | From `config/clusters/<cluster>.yaml`. |
-| `applicationURL` | Yes | none | `https://<filestash-host>`. Filestash builds share URLs from it. |
+| `applicationURL` | Yes | none | `https://<filestash-host>`. Filestash builds share URLs from it. The deployment gives Filestash only the host in `APPLICATION_URL`, because Filestash adds the scheme itself. |
 | `image.name` / `image.tag` / `image.digest` | tag, digest | `machines/filestash` | The vendor publishes only `latest`. The digest is the pin. |
 | `name` | No | `filestash` | Validation rejects any other value: the recipes and manifests use the fixed names. |
 | `secretName` | No | `filestash` | Keys `ADMIN_PASSWORD`, `CONFIG_SECRET`. Validation rejects any other value. |

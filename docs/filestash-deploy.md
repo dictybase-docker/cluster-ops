@@ -1,15 +1,32 @@
 # Filestash File Manager Deploy
 
-The `filestash/` Pulumi project deploys **Filestash** (`machines/filestash`), a web file manager, in front of the cluster MinIO. Collaborators upload files through private upload links into the private bucket `uploads`. The public browses the bucket `downloads` through one read-only public link, and downloads each published file from a direct file URL such as `https://storage.dictycr.org/downloads/<dataset>/<file>`.
+The `filestash/` Pulumi project deploys **Filestash** (`machines/filestash`), a web file manager, in front of the cluster MinIO. This guide covers cluster setup, backups, public routing, upgrades, and verification. For day-to-day sharing, collaborator links, and file publishing after setup, go to [Filestash Sharing and File Management](filestash-sharing.md).
 → [Design](plans/2026-11-17-filestash-design.md) · [Glossary](../GLOSSARY.md)
 
-**Two Pulumi projects make the service.** `filestash/` runs Filestash and holds the admin password hash, `CONFIG_SECRET`, and the MinIO user keys as KMS-encrypted stack values. `filestash-backup/` makes a `restic` snapshot of the Filestash state every 4 hours to `gs://restic-filestash-backup-<project-id>`. Velero does not back up the Filestash state, because a disk snapshot of a live SQLite file is not consistent.
+**Two Pulumi projects make the service.** `filestash/` runs Filestash and holds the admin password hash, `CONFIG_SECRET`, and the MinIO user keys as KMS-encrypted stack values. `filestash-backup/` makes a `restic` snapshot of the Filestash state every 4 hours to `gs://restic-filestash-backup-<project-id>`. Velero does not make a backup of the Filestash state, because a disk snapshot of a live SQLite file is not consistent.
 → [ADR 0001](adr/0001-filestash-state-backup-with-restic.md) · [Backup and restore](reference/filestash/backup-restore.md)
 
-**Each project has two stack files.** `dcr-kube1` (namespace `prod`) uses a Gateway route. `experiments` (namespace `dev`) uses an nginx Ingress, because that cluster has no Gateway stack. Do every first rollout on `experiments`, then on `dcr-kube1`.
+**Each cluster uses its own routing stack.** Do every first rollout on `experiments`, then on `dcr-kube1`. On another cluster, select Gateway or nginx Ingress to match the cluster ingress controller.
 → [First rollout order](reference/filestash/first-run.md)
 
-**Status**: Production procedure. The stack files hold `<...>` placeholders and `backup.maxAgeHours: 0`. Validation rejects both. A deploy cannot start until you do [3. Set the Stack Values](#3-set-the-stack-values).
+**Prerequisites.** Before you start, confirm these items:
+
+- A cluster shell from `just cluster-env --env <env> --cluster <cluster>`.
+- A deployed [MinIO](minio-deploy.md) service in the target namespace.
+- An active ingress controller: nginx Ingress on `experiments`, or [Gateway](gateway-deploy.md) on `dcr-kube1`.
+- DNS write access to add the `A` record for the Filestash host.
+- Backup manager key at `credentials/<project>/sa-manager.json`.
+- Local operator tools: `kubectl`, `mc`, `yq`, `jq`, `htpasswd`, `sqlite3`, and `restic`.
+
+> [!NOTE]
+> **DEV — `experiments` (nginx Ingress, namespace `dev`)**
+> Public route lives in `filestash/Pulumi.experiments.yaml` (`ingress.*`). Direct file host: `storage.dictybase.dev`.
+
+> [!WARNING]
+> **PROD — `dcr-kube1` (Gateway, namespace `prod`)**
+> Public route lives in `gateway/Pulumi.dcr-kube1.yaml` (`routes.filestash.*`). Direct file host: `storage.dictycr.org`.
+
+**Status**: Production procedure. Unconfigured stack files hold `<...>` placeholders and `backup.maxAgeHours: 0`. Validation rejects both until you complete [3. Set the Stack Values](#3-set-the-stack-values).
 
 ![Filestash Deploy Workflow](reference/filestash/filestash-deploy-workflow.png)
 
@@ -24,18 +41,16 @@ The `filestash/` Pulumi project deploys **Filestash** (`machines/filestash`), a 
 - [6. Deploy with the Route Off](#6-deploy-with-the-route-off)
 - [7. Configure and Deploy the State Backup](#7-configure-and-deploy-the-state-backup)
 - [8. Turn On the Public Route](#8-turn-on-the-public-route)
-- [9. Configure the Admin Console, SMTP, and Links](#9-configure-the-admin-console-smtp-and-links)
+- [9. Configure SMTP in the Admin Console](#9-configure-smtp-in-the-admin-console)
 - [10. Make the downloads Bucket Public](#10-make-the-downloads-bucket-public)
-- [11. Publish Files](#11-publish-files)
-- [12. Remove a Published File](#12-remove-a-published-file)
-- [13. Run the Isolation Tests](#13-run-the-isolation-tests)
-- [14. Do a Restore Test](#14-do-a-restore-test)
-- [15. Upgrade and Roll Back](#15-upgrade-and-roll-back)
-- [16. Clean Up Uploads and Audit Links](#16-clean-up-uploads-and-audit-links)
-- [17. Teardown](#17-teardown)
-- [18. Verify](#18-verify)
-- [19. Troubleshooting](#19-troubleshooting)
-- [20. Related Documents](#20-related-documents)
+- [11. Run the Isolation and Public Tests](#11-run-the-isolation-and-public-tests)
+- [12. Do a Restore Test](#12-do-a-restore-test)
+- [13. Upgrade and Roll Back](#13-upgrade-and-roll-back)
+- [14. Teardown](#14-teardown)
+- [15. Verify](#15-verify)
+- [16. Next Step: Sharing and Managing Files](#16-next-step-sharing-and-managing-files)
+- [17. Troubleshooting](#17-troubleshooting)
+- [18. Related Documents](#18-related-documents)
 
 ---
 
@@ -45,10 +60,10 @@ For experienced users. Full details are in the sections below.
 
 | Intent | Sections |
 |---|---|
-| First rollout on a cluster | 1 to 11, 13, 14, 18 |
-| Publish reviewed uploads | 11 |
-| Recover lost or damaged state | 14 (`--in-place yes`) |
-| Upgrade Filestash | 15 |
+| First rollout on a cluster | 1 to 12, 15, then [Sharing Guide](filestash-sharing.md) |
+| Recover lost or damaged state | 12 (`--in-place yes`) |
+| Upgrade Filestash | 13 |
+| Day-to-day sharing, upload links, and publishing | [Filestash Sharing and File Management](filestash-sharing.md) |
 
 ```bash
 # Enter the cluster environment first
@@ -57,9 +72,9 @@ just cluster-env --env <env> --cluster <cluster>
 # 1. Initialize both backend stacks (experiments and dcr-kube1; use scaffold-filestash-stack on a new cluster)
 just gcp-pulumi new-stack --folder filestash
 just gcp-pulumi new-stack --folder filestash-backup
-# 2. Build and push the plugin bundle with today's date as its tag
+# 2. Build and push the plugin bundle once (experiments only; reuse tag and digest on dcr-kube1)
 just filestash build-plugins --tag "$(date +%Y.%m.%d)"
-# 3. Set the host and recovery point target. Use the plugin tag and digest from step 2.
+# 3. Set the host, recovery point target, and plugin pins from step 2
 just gcp-pulumi set-config --folder filestash --key properties.applicationURL --value https://<filestash-host>
 just gcp-pulumi set-config --folder filestash --key properties.backup.maxAgeHours --value <hours>
 just gcp-pulumi set-config --folder filestash --key properties.plugins.image.tag --value <tag>
@@ -75,31 +90,27 @@ just filestash deploy
 just filestash configure-backup
 just filestash deploy-backup
 just filestash backup-now
-# 8a. Route on, experiments only (filestash stack)
+# 8a. DEV (experiments): enable nginx Ingress
 just gcp-pulumi set-config --folder filestash --key properties.ingress.hosts.0 --value <filestash-host>
 just gcp-pulumi set-config --folder filestash --key properties.ingress.enabled --value true
 just filestash deploy
-# 8b. Route on, dcr-kube1 only (gateway stack)
+# 8b. PROD (dcr-kube1): enable Gateway route
 just gcp-pulumi set-config --folder gateway --key properties.routes.filestash.hosts.0 --value <filestash-host>
 just gcp-pulumi set-config --folder gateway --key properties.routes.filestash.enabled --value true
 just gateway deploy
-# 8c. After the DNS record resolves, from a host outside the cluster
+# 8c. After the DNS A record resolves, from a host outside the cluster
 just filestash probe-admin --host <filestash-host>
-# 9. Admin console (SMTP) through the port-forward, then links at https://<filestash-host>/
+# 9. Admin console (SMTP setup)
 just filestash admin
-just filestash login-keys --role intake
-just filestash login-keys --role public
 # 10. Public read on downloads
 just filestash publish-bucket
-# 11. Publish reviewed uploads, then probe one direct file URL
-just filestash publish --source <collaborator>/<path> --dataset <name>
+# 11. After creating links and publishing one test file (see Sharing Guide)
 just filestash probe-public --host <minio-host> --key <dataset>/<file>
-# 13. Isolation tests at https://<filestash-host>/, then the link audit
 just filestash audit-shares
-# 14. Restore test
+# 12. Restore test
 just filestash restore-state --target-namespace filestash-restore-test
 just filestash restore-cleanup --target-namespace filestash-restore-test
-# 18. Verify
+# 15. Verify
 just filestash verify
 ```
 
@@ -108,20 +119,13 @@ Optional steps:
 ```bash
 # 1. Scaffold stack files and backend stacks (a new cluster with no Pulumi.<stack>.yaml)
 just gcp-pulumi scaffold-filestash-stack --state-size 5Gi --host <filestash-host>
-# 12. Remove one published file
-just filestash unpublish-file --key <dataset>/<file> --confirm yes
-# 14. Disaster recovery (destructive)
+# 12. Disaster recovery (destructive)
 just filestash list-snapshots
 just filestash restore-state --in-place yes --snapshot <id>
-# 15. Upgrade, and roll back
+# 13. Upgrade, and roll back
 just filestash upgrade --tag <tag> --digest sha256:<digest>
 just filestash rollback
-# 16. Retention and link audit
-just filestash purge-uploads --older-than <days>
-just filestash audit-shares
-# Grow the state PVC
-just filestash resize-state --size <quantity>
-# 17. Teardown (destructive: deletes every share link)
+# 14. Teardown (destructive: deletes every share link)
 just filestash teardown --delete-pvc yes
 ```
 
@@ -152,7 +156,7 @@ just gcp-pulumi scaffold-filestash-stack --state-size 5Gi --host <filestash-host
 
 ## 2. Build the Plugin Bundle
 
-Build and push the plugin bundle. Use today's date as the tag for the new image.
+Build and push the plugin bundle once with today's date as its tag. On `dcr-kube1`, do not run this step again. Reuse the tag and digest from `experiments`.
 → [Plugin bundle details](reference/filestash/plugins.md#just-filestash-build-plugins)
 
 ```bash
@@ -163,7 +167,7 @@ just filestash build-plugins --tag "$(date +%Y.%m.%d)"
 
 ## 3. Set the Stack Values
 
-Replace each `<...>` placeholder and set the recovery point target. Use the tag and `sha256:` digest from step 2. The route host comes later, in [8. Turn On the Public Route](#8-turn-on-the-public-route).
+Replace each `<...>` placeholder and set the recovery point target (`backup.maxAgeHours`, larger than 4, for example `6`). Use the tag and `sha256:` digest from step 2. The route host comes later, in [8. Turn On the Public Route](#8-turn-on-the-public-route).
 → [Placeholders for each cluster](reference/filestash/install.md#stack-values-to-set)
 
 ```bash
@@ -211,7 +215,7 @@ just filestash deploy
 
 ## 7. Configure and Deploy the State Backup
 
-`configure-backup` makes the backup service account and its key with the `sa-manager` key file. Then deploy the bucket and CronJob, and make the first snapshot. Filestash stays up during each backup.
+`configure-backup` makes the backup service account and its key with `credentials/<project>/sa-manager.json`. Then deploy the bucket and CronJob, and make the first snapshot. Filestash stays up during each backup.
 → [Backup and restore](reference/filestash/backup-restore.md)
 
 ```bash
@@ -224,10 +228,11 @@ just filestash backup-now
 
 ## 8. Turn On the Public Route
 
-Filestash accepts user logins and share links only at the `applicationURL` host. The port-forward serves only `/admin`. Set the route to ON before the link and isolation steps. The admin block keeps `/admin` off the internet. Add the DNS `A` record, then run `probe-admin` from an external host. If the probe fails, set the route to OFF again.
+Filestash accepts logins and share links only at the `applicationURL` host. Set the route to ON for your cluster. Add the DNS `A` record, wait for TLS, then run `probe-admin` externally. If the probe fails, set the route to OFF.
 → [Admin access and route](reference/filestash/admin-access.md#dns-sequence)
 
-**On `experiments` (nginx Ingress in the `filestash` stack):**
+> [!NOTE]
+> **DEV — `experiments` (nginx Ingress in the `filestash` stack)**
 
 ```bash
 just gcp-pulumi set-config --folder filestash --key properties.ingress.hosts.0 --value <filestash-host>
@@ -237,7 +242,8 @@ just filestash deploy
 
 ---
 
-**On `dcr-kube1` (Gateway route in the `gateway` stack):**
+> [!WARNING]
+> **PROD — `dcr-kube1` (Gateway route in the `gateway` stack)**
 
 ```bash
 just gcp-pulumi set-config --folder gateway --key properties.routes.filestash.hosts.0 --value <filestash-host>
@@ -247,7 +253,7 @@ just gateway deploy
 
 ---
 
-**On both clusters, after the DNS record resolves, from a host outside the cluster:**
+**On all clusters, after the DNS `A` record resolves, from a host outside the cluster:**
 
 ```bash
 just filestash probe-admin --host <filestash-host>
@@ -255,15 +261,13 @@ just filestash probe-admin --host <filestash-host>
 
 ---
 
-## 9. Configure the Admin Console, SMTP, and Links
+## 9. Configure SMTP in the Admin Console
 
-Open the admin console at `http://localhost:8334/admin` through the port-forward and set SMTP. Then log in at `https://<filestash-host>/` with the printed keys. Make each upload link as `filestash-intake` and the public link as `filestash-public`.
-→ [Links and SMTP](reference/filestash/shares.md) · [What a collaborator sees](reference/filestash/collaborator.md)
+Open the admin console at `http://localhost:8334/admin` through the port-forward and log in with the admin password from step 4. Set the `email` fields (server, port `587`, username, password, and from) so upload links can send verification codes.
+→ [Admin console and SMTP details](reference/filestash/admin-access.md#smtp)
 
 ```bash
 just filestash admin
-just filestash login-keys --role intake
-just filestash login-keys --role public
 ```
 
 ---
@@ -279,41 +283,25 @@ just filestash publish-bucket
 
 ---
 
-## 11. Publish Files
+## 11. Run the Isolation and Public Tests
 
-Copy reviewed uploads from `uploads/<source>/` to `downloads/<dataset>/`. The recipe refuses to replace a file and prints each direct file URL. Then probe one published file from an external host.
-→ [Publish details](reference/filestash/publish.md) · [Public probe](reference/filestash/operations.md#just-filestash-probe-public)
+Follow [Filestash Sharing and File Management](filestash-sharing.md) to make the public link, make two test upload links, upload a test file, and publish it. Do the isolation checks and delete both test links. Then run `probe-public` externally and `audit-shares`.
+→ [Isolation tests](reference/filestash/first-run.md#isolation-tests) · [Public probe](reference/filestash/operations.md#just-filestash-probe-public)
+
+> [!NOTE]
+> **DEV — `experiments`**: pass `--host storage.dictybase.dev`
+
+> [!WARNING]
+> **PROD — `dcr-kube1`**: pass `--host storage.dictycr.org`
 
 ```bash
-just filestash publish --source <collaborator>/<path> --dataset <name>
 just filestash probe-public --host <minio-host> --key <dataset>/<file>
-```
-
----
-
-## 12. Remove a Published File
-
-**Optional.** Delete one published file. Its direct file URL then returns 404.
-→ [Publish details](reference/filestash/publish.md#just-filestash-unpublish-file)
-
-```bash
-just filestash unpublish-file --key <dataset>/<file> --confirm yes
-```
-
----
-
-## 13. Run the Isolation Tests
-
-Do a test of two upload links (Alice and Bob) at `https://<filestash-host>/`. When a test fails, set the route to OFF and ask for a security review. Delete the test links, then audit the remaining links.
-→ [Isolation tests](reference/filestash/first-run.md#isolation-tests)
-
-```bash
 just filestash audit-shares
 ```
 
 ---
 
-## 14. Do a Restore Test
+## 12. Do a Restore Test
 
 Restore the newest snapshot into a new namespace with no egress for Filestash. Examine the restored state. Then delete the namespace. For disaster recovery, use `--in-place yes`.
 → [Backup and restore](reference/filestash/backup-restore.md#just-filestash-restore-state)
@@ -325,7 +313,7 @@ just filestash restore-cleanup --target-namespace filestash-restore-test
 
 ---
 
-## 15. Upgrade and Roll Back
+## 13. Upgrade and Roll Back
 
 **Optional.** Upgrade makes a snapshot first, prints its id, and saves the current image. Run `rollback` only when the new release fails.
 → [Upgrade](reference/filestash/operations.md#just-filestash-upgrade) · [Rollback](reference/filestash/operations.md#just-filestash-rollback)
@@ -337,19 +325,7 @@ just filestash rollback
 
 ---
 
-## 16. Clean Up Uploads and Audit Links
-
-**Optional.** List or delete uploads after the retention period. Do a check of each share link against the rules.
-→ [Operations](reference/filestash/operations.md#just-filestash-purge-uploads)
-
-```bash
-just filestash purge-uploads --older-than <days>
-just filestash audit-shares
-```
-
----
-
-## 17. Teardown
+## 14. Teardown
 
 **Destructive.** Deletes the state PVC: `config.json` and every share link. The buckets and the restic snapshots stay.
 → [Operations](reference/filestash/operations.md#just-filestash-teardown)
@@ -360,7 +336,7 @@ just filestash teardown --delete-pvc yes
 
 ---
 
-## 18. Verify
+## 15. Verify
 
 Read-only checks: rollout, PVC use, plugins, browser shell off, and bucket policies. Also snapshot age, the backup Secret, and the Velero label on the state PVC.
 → [Verify details](reference/filestash/verify.md)
@@ -371,23 +347,27 @@ just filestash verify
 
 ---
 
-## 19. Troubleshooting
+## 16. Next Step: Sharing and Managing Files
+
+Cluster setup is complete. Go to [Filestash Sharing and File Management](filestash-sharing.md) to log in, make public and collaborator links, review uploads, publish or remove files, and revoke links.
+
+---
+
+## 17. Troubleshooting
 
 → [Full troubleshooting table](reference/filestash/troubleshooting.md)
 
 ---
 
-## 20. Related Documents
+## 18. Related Documents
 
+- [Filestash Sharing and File Management](filestash-sharing.md)
 - [Design](plans/2026-11-17-filestash-design.md), [implementation plan](plans/2026-11-17-filestash-implementation.md), and [ADR 0001](adr/0001-filestash-state-backup-with-restic.md)
 - [Glossary](../GLOSSARY.md)
 - [First rollout order](reference/filestash/first-run.md)
 - [Install details](reference/filestash/install.md)
 - [Users and policies](reference/filestash/users-and-policies.md)
 - [Plugin details](reference/filestash/plugins.md)
-- [Links and SMTP](reference/filestash/shares.md)
-- [What a collaborator sees](reference/filestash/collaborator.md)
-- [Publish details](reference/filestash/publish.md)
 - [Admin access and route](reference/filestash/admin-access.md)
 - [Backup and restore](reference/filestash/backup-restore.md)
 - [Operations](reference/filestash/operations.md)
