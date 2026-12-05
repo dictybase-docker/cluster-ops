@@ -59,7 +59,7 @@ case "$url" in
         cp "$STUB_DOCX_ZIP" "$out"; exit 0 ;;
     http://localhost:19000/healthz) exit 0 ;;
     http://localhost:19000/about) printf '%s' "${STUB_ABOUT:-}"; exit 0 ;;
-    http://localhost:19000/admin/tty/) printf '%s' "${STUB_TTY_CODE:-404}"; exit 0 ;;
+    http://localhost:19000/admin/tty/) printf '%s' "${STUB_TTY_CODE:-200}"; exit 0 ;;
     https://storage.test/*)
         code=200
         if [[ "$method" != GET || "$url" == */downloads/ || "$url" == */uploads/* ]]; then code=403
@@ -520,7 +520,8 @@ expect_failure 'state PVC use' "${vok[@]}" "STUB_DF_USE=81" "$just_bin" filestas
 echo '  test_verify_fails_on_full_pvc: PASS'
 expect_failure 'plugin application_adobe missing' "${vok[@]}" "STUB_ABOUT=theme_apple" "$just_bin" filestash verify
 expect_failure 'plugin application_docx missing' "${vok[@]}" "STUB_ABOUT=${about/application_docx/application_office}" "$just_bin" filestash verify
-expect_failure '/admin/tty/ returned 200' "${vok[@]}" "STUB_TTY_CODE=200" "$just_bin" filestash verify
+expect_failure 'the browser shell is on' "${vok[@]}" "STUB_TTY_CODE=401" "$just_bin" filestash verify
+run_recipe "${vok[@]}" "STUB_TTY_CODE=404" "$just_bin" filestash verify | rg -q 'all checks passed'
 echo '  test_verify_checks_plugins: PASS'
 printf '{"Statement":[]}' > "$tmp_dir/anon.json"
 expect_failure 'downloads anonymous policy differs' "${vok[@]}" "STUB_ANON_FILE=$tmp_dir/anon.json" "$just_bin" filestash verify

@@ -344,8 +344,11 @@ verify stack="" namespace="":
         for p in $FS_EXPECTED; do
             [[ "$about" == *"$p"* ]] || { echo "plugin $p missing from /about"; exit 1; }
         done
+        # With console_enable=false, Filestash registers no /admin/tty/ route, and the
+        # path falls through to the web page (200) or 404. The shell answers 401 with
+        # a Basic auth challenge, so only 401 means that the shell is on.
         code=$(curl -s -o /dev/null -w "%{http_code}" "$FS_URL/admin/tty/")
-        [[ "$code" == "404" ]] || { echo "/admin/tty/ returned $code (browser shell must be off)"; exit 1; }
+        [[ "$code" != "401" ]] || { echo "/admin/tty/ returned 401: the browser shell is on (set console_enable=false)"; exit 1; }
     '; then
         ok "/healthz, plugins on /about, /admin/tty/ off"
     else
