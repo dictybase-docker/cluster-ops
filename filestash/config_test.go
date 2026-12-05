@@ -133,43 +133,81 @@ func readStack(t *testing.T, path string) FilestashConfig {
 	t.Helper()
 	raw, err := os.ReadFile(path)
 	require.NoError(t, err)
+	var generic map[string]any
+	require.NoError(t, yaml.Unmarshal(raw, &generic))
+	plain, err := yaml.Marshal(opaqueSecure(generic))
+	require.NoError(t, err)
 	var sf stackFile
-	require.NoError(t, yaml.Unmarshal(raw, &sf))
+	require.NoError(t, yaml.Unmarshal(plain, &sf))
 	cfg, ok := sf.Config["filestash:properties"]
 	require.True(t, ok, "%s has no filestash:properties", path)
 	return cfg
 }
 
+// opaqueSecure replaces each Pulumi `secure:` value with a fixed string, so
+// a stack file with encrypted values decodes into FilestashConfig. The string
+// starts with "$2", because validation reads the admin hash as bcrypt.
+func opaqueSecure(v any) any {
+	switch node := v.(type) {
+	case map[string]any:
+		if _, isSecure := node["secure"]; isSecure && len(node) == 1 {
+			return "$2y$10$encrypted-in-the-stack-file"
+		}
+		out := make(map[string]any, len(node))
+		for k, child := range node {
+			out[k] = opaqueSecure(child)
+		}
+		return out
+	case []any:
+		out := make([]any, len(node))
+		for i, child := range node {
+			out[i] = opaqueSecure(child)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+// TestStackFilesValidate accepts a stack file at any rollout stage: only
+// placeholder errors are allowed, and a route that is off never fails on
+// ingress fields.
 func TestStackFilesValidate(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		file      string
 		namespace string
-		ingress   bool
 	}{
-		{"Pulumi.dcr-kube1.yaml", "prod", false},
-		{"Pulumi.experiments.yaml", "dev", false},
+		{"Pulumi.dcr-kube1.yaml", "prod"},
+		{"Pulumi.experiments.yaml", "dev"},
 	}
 	for _, tc := range cases {
 		cfg := readStack(t, tc.file)
 		cfg.ApplyDefaults()
 		require.Equal(t, tc.namespace, cfg.Namespace, tc.file)
-		require.Equal(t, tc.ingress, cfg.Ingress.Enabled, tc.file)
 		require.NotEmpty(t, cfg.Storage.Size, tc.file)
 		err := cfg.Validate()
 		if err != nil {
 			require.Contains(t, err.Error(), "placeholder", "%s: only placeholder errors are allowed", tc.file)
-			require.NotContains(t, err.Error(), "ingress", "%s: the first deploy runs with the route off", tc.file)
+			if !cfg.Ingress.Enabled {
+				require.NotContains(t, err.Error(), "ingress", "%s: a route that is off ignores ingress fields", tc.file)
+			}
 		}
 	}
 }
 
-// TestExperimentsIngressReadyForRouteStep checks that the experiments stack
-// keeps the Ingress settings for the route step, with the Ingress off.
-func TestExperimentsIngressReadyForRouteStep(t *testing.T) {
+// TestDcrKube1NeverUsesIngress checks that the Gateway cluster keeps the
+// Ingress off. Its public route lives in the gateway stack.
+func TestDcrKube1NeverUsesIngress(t *testing.T) {
+	t.Parallel()
+	require.False(t, readStack(t, "Pulumi.dcr-kube1.yaml").Ingress.Enabled)
+}
+
+// TestExperimentsIngressSettings checks that the experiments stack keeps the
+// Ingress settings, with the route on or off.
+func TestExperimentsIngressSettings(t *testing.T) {
 	t.Parallel()
 	cfg := readStack(t, "Pulumi.experiments.yaml")
-	require.False(t, cfg.Ingress.Enabled)
 	require.Equal(t, "nginx", cfg.Ingress.ClassName)
 	require.Equal(t, "filestash-tls-secret", cfg.Ingress.TLSSecret)
 	require.Equal(t, "kcert.dev/ingress", cfg.Ingress.Label.Name)

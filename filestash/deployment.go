@@ -109,7 +109,7 @@ func (f *Filestash) mainContainer() *corev1.ContainerArgs {
 		Env: corev1.EnvVarArray{
 			f.secretEnv(adminPasswordKey),
 			f.secretEnv(configSecretKey),
-			&corev1.EnvVarArgs{Name: pulumi.String("APPLICATION_URL"), Value: pulumi.String(cfg.ApplicationURL)},
+			&corev1.EnvVarArgs{Name: pulumi.String("APPLICATION_URL"), Value: pulumi.String(cfg.Host())},
 		},
 		ReadinessProbe: f.probe(),
 		LivenessProbe:  f.probe(),

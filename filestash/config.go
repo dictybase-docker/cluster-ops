@@ -102,6 +102,13 @@ type ImageConfig struct {
 	Digest string `json:"digest"`
 }
 
+// Host is applicationURL without its https:// scheme. Filestash stores
+// APPLICATION_URL as general.host and adds the scheme itself, so a value with
+// a scheme gives share links such as https://https://<host>/.
+func (c FilestashConfig) Host() string {
+	return strings.TrimPrefix(c.ApplicationURL, "https://")
+}
+
 // Ref is the pinned image reference. The digest wins over the tag.
 func (i ImageConfig) Ref() string {
 	return fmt.Sprintf("%s:%s@%s", i.Name, i.Tag, i.Digest)

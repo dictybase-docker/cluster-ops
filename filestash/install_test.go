@@ -128,7 +128,7 @@ func TestDeploymentEnv(t *testing.T) {
 		require.Equal(t, "filestash", dig(t, byName[key], "valueFrom", "secretKeyRef", "name"))
 		require.Equal(t, key, dig(t, byName[key], "valueFrom", "secretKeyRef", "key"))
 	}
-	require.Equal(t, "https://"+testHost, byName["APPLICATION_URL"]["value"])
+	require.Equal(t, testHost, byName["APPLICATION_URL"]["value"], "Filestash adds the scheme itself")
 }
 
 func TestInitContainerSeedsOnlyWhenAbsent(t *testing.T) {
@@ -275,6 +275,7 @@ func TestSeedDisablesConsole(t *testing.T) {
 	require.Equal(t, false, dig(t, seed, "features", "server", "console_enable"))
 	require.EqualValues(t, 5, dig(t, seed, "features", "search", "explore_timeout"))
 	require.Equal(t, false, dig(t, seed, "log", "telemetry"))
+	require.Equal(t, true, dig(t, seed, "general", "force_ssl"))
 }
 
 func TestSecretsFromStackConfig(t *testing.T) {

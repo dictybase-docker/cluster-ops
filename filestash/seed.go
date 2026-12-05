@@ -25,7 +25,8 @@ const (
 // first start live on the state PVC, so the seed is copied only once.
 func seedDocument(cfg *FilestashConfig) map[string]any {
 	return map[string]any{
-		"general": map[string]any{"name": "dictyBase files"},
+		// force_ssl makes Filestash build https:// share links and send HSTS.
+		"general": map[string]any{"name": "dictyBase files", "force_ssl": true},
 		"features": map[string]any{
 			"server": map[string]any{"console_enable": false},
 			"search": map[string]any{"explore_timeout": searchTimeoutSecs},
