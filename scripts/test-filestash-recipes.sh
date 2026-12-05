@@ -373,12 +373,13 @@ echo '  test_build_plugins_has_no_office_dependency_lock: PASS'
 echo "=== 4. MinIO policy files ==="
 pol=filestash/policies
 actions() { jq -c '[.Statement[] | {a: (.Action | sort), r: (.Resource | sort)}] | sort' "$pol/$1.json"; }
-[[ "$(actions intake)" == '[{"a":["s3:ListBucket"],"r":["arn:aws:s3:::uploads"]},{"a":["s3:PutObject"],"r":["arn:aws:s3:::uploads/*"]}]' ]]
+[[ "$(actions intake)" == '[{"a":["s3:GetObject"],"r":["arn:aws:s3:::uploads/*/"]},{"a":["s3:ListBucket"],"r":["arn:aws:s3:::uploads"]},{"a":["s3:PutObject"],"r":["arn:aws:s3:::uploads/*"]}]' ]]
 [[ "$(actions public)" == '[{"a":["s3:GetObject"],"r":["arn:aws:s3:::downloads/*"]},{"a":["s3:ListBucket"],"r":["arn:aws:s3:::downloads"]}]' ]]
 [[ "$(actions operator)" == '[{"a":["s3:DeleteObject","s3:GetObject"],"r":["arn:aws:s3:::uploads/*"]},{"a":["s3:GetObject"],"r":["arn:aws:s3:::downloads/*"]},{"a":["s3:ListBucket"],"r":["arn:aws:s3:::downloads","arn:aws:s3:::uploads"]}]' ]]
 [[ "$(actions publisher)" == '[{"a":["s3:DeleteObject","s3:GetObject","s3:PutObject"],"r":["arn:aws:s3:::downloads/*"]},{"a":["s3:GetObject"],"r":["arn:aws:s3:::uploads/*"]},{"a":["s3:ListBucket"],"r":["arn:aws:s3:::downloads","arn:aws:s3:::uploads"]}]' ]]
 [[ "$(actions downloads-anonymous)" == '[{"a":["s3:GetObject"],"r":["arn:aws:s3:::downloads/*"]}]' ]]
-jq -e '[.Statement[].Action[]] | index("s3:GetObject") | not' "$pol/intake.json" >/dev/null
+# intake reads only folder markers (keys that end in /), never an uploaded file.
+jq -e '[.Statement[] | select(.Action | index("s3:GetObject")) | .Resource[]] == ["arn:aws:s3:::uploads/*/"]' "$pol/intake.json" >/dev/null
 jq -e '[.Statement[] | select(.Resource[] | startswith("arn:aws:s3:::downloads/")) | .Action[]] | index("s3:PutObject") | not' "$pol/operator.json" >/dev/null
 echo '  test_policy_files: PASS'
 
