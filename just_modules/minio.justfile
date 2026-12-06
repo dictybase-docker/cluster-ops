@@ -989,3 +989,271 @@ bootstrap-from-snapshot namespace bucket snapshot="latest" s3_bucket="" server="
         --interval {{ quote(interval) }}
 
     echo "MinIO bootstrap restore complete. Next: just minio deploy-backup"
+
+# ── public CDN bucket ────────────────────────────────────────────────────────
+
+# Print the MinIO namespace from properties.namespace of minio/Pulumi.<stack>.yaml.
+# An explicit --namespace that does not match the stack config fails.
+# Usage: NS=$(just minio _resolve-namespace [--namespace <ns>] [--stack <name>])
+[private]
+[arg("namespace", long="namespace", short="n", help="Namespace (defaults to properties.namespace; a mismatch fails)")]
+[arg("stack", long="stack", short="s", help="Pulumi stack name (defaults to PULUMI_STACK)")]
+[no-cd]
+_resolve-namespace namespace="" stack="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    WANT_NS={{ quote(namespace) }}
+    STACK=$(just minio _require-stack --stack {{ quote(stack) }})
+    CFG="minio/Pulumi.$STACK.yaml"
+    if [[ ! -f "$CFG" ]]; then
+        echo "Error: $CFG does not exist — pass --stack or enter 'just cluster-env'." >&2
+        exit 1
+    fi
+    NS=$(yq -r '.config."minio:properties".namespace // ""' "$CFG")
+    if [[ -z "$NS" ]]; then
+        echo "Error: properties.namespace is not set in $CFG." >&2
+        exit 1
+    fi
+    if [[ -n "$WANT_NS" && "$WANT_NS" != "$NS" ]]; then
+        echo "Error: --namespace '$WANT_NS' does not match properties.namespace '$NS' in $CFG." >&2
+        exit 1
+    fi
+    echo "$NS"
+
+# Configure a MinIO bucket as a public origin for release assets that a GitHub
+# workflow publishes: bucket + version history, anonymous read of objects (no
+# list), a write policy scoped to the bucket, a CI user with that policy, and
+# the MINIO_* variables and secrets in the GitHub repository.
+# Re-runnable. An existing CI user keeps its secret key unless --rotate-secret yes.
+# Usage: just minio configure-cdn-bucket --bucket <name> --repo <owner/name> --endpoint <https-url> [--user <name>] [--rotate-secret yes] [--namespace <ns>] [--stack <name>] [--secret <name>]
+[arg("bucket", long="bucket", short="b", help="Bucket name; it is also the first path part of each public URL")]
+[arg("repo", long="repo", short="r", help="GitHub repository that publishes to the bucket, as owner/name")]
+[arg("endpoint", long="endpoint", short="e", help="Public HTTPS URL of this MinIO, e.g. https://storage.example.org")]
+[arg("user", long="user", short="u", help="MinIO user for the workflow (default <bucket>-ci); it is also the access key")]
+[arg("rotate_secret", long="rotate-secret", help="Pass 'yes' to give an existing CI user a new secret key")]
+[arg("namespace", long="namespace", short="n", help="Namespace (defaults to properties.namespace; a mismatch fails)")]
+[arg("stack", long="stack", short="s", help="Pulumi stack name (defaults to PULUMI_STACK)")]
+[arg("secret", long="secret", short="c", help="Secret holding this MinIO's root credentials")]
+[group('minio')]
+[no-cd]
+configure-cdn-bucket bucket="" repo="" endpoint="" user="" rotate_secret="no" namespace="" stack="" secret="minio-root":
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    BUCKET={{ quote(bucket) }}
+    REPO={{ quote(repo) }}
+    ENDPOINT={{ quote(endpoint) }}
+    CI_USER={{ quote(user) }}
+    ROTATE={{ quote(rotate_secret) }}
+    SECRET={{ quote(secret) }}
+    [[ -z "$CI_USER" ]] && CI_USER="${BUCKET}-ci"
+    for pair in "--bucket:$BUCKET" "--repo:$REPO" "--endpoint:$ENDPOINT"; do
+        if [[ -z "${pair#*:}" ]]; then
+            echo "Error: ${pair%%:*} is required." >&2
+            exit 1
+        fi
+    done
+
+    # ── preflight: every check runs before the first change ──
+    if [[ ! "$BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]; then
+        echo "Error: --bucket '$BUCKET' is not a valid S3 bucket name." >&2
+        exit 1
+    fi
+    if [[ ! "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+        echo "Error: --repo '$REPO' must be owner/name." >&2
+        exit 1
+    fi
+    if [[ ! "$ENDPOINT" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then
+        echo "Error: --endpoint '$ENDPOINT' must be https://<host>[:port] with no path." >&2
+        exit 1
+    fi
+    if [[ ! "$CI_USER" =~ ^[A-Za-z0-9_.-]{3,64}$ ]]; then
+        echo "Error: --user '$CI_USER' must be 3-64 characters of A-Z a-z 0-9 _ . -" >&2
+        exit 1
+    fi
+    if [[ "$ROTATE" != "yes" && "$ROTATE" != "no" ]]; then
+        echo "Error: --rotate-secret must be 'yes' or 'no'." >&2
+        exit 1
+    fi
+    NS=$(just minio _resolve-namespace --namespace {{ quote(namespace) }} --stack {{ quote(stack) }})
+    if ! gh repo view "$REPO" --json name >/dev/null 2>&1; then
+        echo "Error: gh cannot read repository '$REPO' — run 'gh auth login' or check the name." >&2
+        exit 1
+    fi
+    if ! curl -fsS --max-time 15 -o /dev/null "$ENDPOINT/minio/health/live"; then
+        echo "Error: $ENDPOINT/minio/health/live does not answer — check the gateway route and DNS." >&2
+        exit 1
+    fi
+    ROOT_USER=$(kubectl get secret "$SECRET" -n "$NS" -o jsonpath='{.data.rootUser}' | base64 -d)
+    ROOT_PASS=$(kubectl get secret "$SECRET" -n "$NS" -o jsonpath='{.data.rootPassword}' | base64 -d)
+    if [[ -z "$ROOT_USER" || -z "$ROOT_PASS" ]]; then
+        echo "Error: could not read root credentials from Secret '$SECRET' in '$NS'." >&2
+        exit 1
+    fi
+
+    MC_CONFIG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mc-config.XXXXXX")"
+    export MC_CONFIG_DIR
+    trap 'rm -rf "$MC_CONFIG_DIR"' EXIT
+
+    jq -n --arg b "$BUCKET" '{Version:"2012-10-17",Statement:[{Effect:"Allow",Principal:{AWS:["*"]},Action:["s3:GetObject"],Resource:["arn:aws:s3:::\($b)/*"]}]}' \
+        > "$MC_CONFIG_DIR/public-read.json"
+    jq -n --arg b "$BUCKET" '{Version:"2012-10-17",Statement:[{Effect:"Allow",Action:["s3:PutObject","s3:GetObject","s3:DeleteObject"],Resource:["arn:aws:s3:::\($b)/*"]},{Effect:"Allow",Action:["s3:ListBucket","s3:GetBucketLocation"],Resource:["arn:aws:s3:::\($b)"]}]}' \
+        > "$MC_CONFIG_DIR/publish.json"
+
+    pct() {
+        local s="$1" out="" i c
+        for ((i = 0; i < ${#s}; i++)); do
+            c=${s:i:1}
+            case "$c" in
+                [A-Za-z0-9._~-]) out+="$c" ;;
+                *) printf -v c '%%%02X' "'$c"; out+="$c" ;;
+            esac
+        done
+        printf '%s' "$out"
+    }
+    USER_ENC=$(pct "$ROOT_USER")
+    PASS_ENC=$(pct "$ROOT_PASS")
+    unset ROOT_USER ROOT_PASS
+
+    # Root credentials reach mc through MC_HOST_<alias> in the child env, never argv.
+    # The CI secret key goes from openssl straight into gh and mc, never to stdout.
+    export USER_ENC PASS_ENC BUCKET REPO CI_USER ROTATE
+    go run ./cmd/cluster-ops forward run --ns "$NS" --svc minio --remote-port 9000 -- \
+        bash -c '
+            set -euo pipefail
+            export MC_HOST_minio_dst="http://${USER_ENC}:${PASS_ENC}@localhost:${FORWARD_PORT}"
+            POLICY="${BUCKET}-publish"
+
+            mc mb --ignore-existing "minio_dst/$BUCKET"
+            mc version enable "minio_dst/$BUCKET"
+            mc anonymous set-json "$MC_CONFIG_DIR/public-read.json" "minio_dst/$BUCKET"
+            mc admin policy create minio_dst "$POLICY" "$MC_CONFIG_DIR/publish.json"
+
+            if mc admin user info minio_dst "$CI_USER" >/dev/null 2>&1; then
+                USER_EXISTS=yes
+            else
+                USER_EXISTS=no
+            fi
+            if [[ "$USER_EXISTS" == "no" || "$ROTATE" == "yes" ]]; then
+                SK=$(openssl rand -hex 32)
+                # GitHub first: if the MinIO step fails, a rerun finds no user
+                # and writes a fresh pair, so GitHub never keeps a stale key.
+                printf "%s" "$CI_USER" | gh secret set MINIO_ACCESS_KEY -R "$REPO"
+                printf "%s" "$SK" | gh secret set MINIO_SECRET_KEY -R "$REPO"
+                printf "%s\n%s\n" "$CI_USER" "$SK" | mc admin user add minio_dst >/dev/null
+                unset SK
+                echo "User $CI_USER: secret key written to MinIO and to $REPO secrets."
+            else
+                echo "User $CI_USER exists — secret key unchanged (pass --rotate-secret yes to replace it)."
+            fi
+
+            if mc admin user info minio_dst "$CI_USER" --json | jq -e --arg p "$POLICY" ".policyName // \"\" | split(\",\") | index(\$p)" >/dev/null; then
+                echo "Policy $POLICY already attached to $CI_USER."
+            else
+                mc admin policy attach minio_dst "$POLICY" --user "$CI_USER"
+            fi
+        '
+    unset USER_ENC PASS_ENC
+
+    gh variable set MINIO_ENDPOINT -R "$REPO" -b "$ENDPOINT"
+    gh variable set MINIO_BUCKET -R "$REPO" -b "$BUCKET"
+
+    echo
+    echo "Bucket '$BUCKET' is ready for $REPO. Next: just minio verify-cdn-bucket --bucket $BUCKET --repo $REPO --endpoint $ENDPOINT"
+
+# Check a CDN bucket end to end through the public endpoint: anonymous read of
+# a probe object, content type, CORS answer, no anonymous list, the CI user and
+# its policy, and the GitHub variables. Removes the probe object on exit.
+# Usage: just minio verify-cdn-bucket --bucket <name> --repo <owner/name> --endpoint <https-url> [--user <name>] [--namespace <ns>] [--stack <name>] [--secret <name>]
+[arg("bucket", long="bucket", short="b", help="Bucket name")]
+[arg("repo", long="repo", short="r", help="GitHub repository that publishes to the bucket, as owner/name")]
+[arg("endpoint", long="endpoint", short="e", help="Public HTTPS URL of this MinIO")]
+[arg("user", long="user", short="u", help="MinIO user for the workflow (default <bucket>-ci)")]
+[arg("namespace", long="namespace", short="n", help="Namespace (defaults to properties.namespace; a mismatch fails)")]
+[arg("stack", long="stack", short="s", help="Pulumi stack name (defaults to PULUMI_STACK)")]
+[arg("secret", long="secret", short="c", help="Secret holding this MinIO's root credentials")]
+[group('minio')]
+[no-cd]
+verify-cdn-bucket bucket="" repo="" endpoint="" user="" namespace="" stack="" secret="minio-root":
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    BUCKET={{ quote(bucket) }}
+    REPO={{ quote(repo) }}
+    ENDPOINT={{ quote(endpoint) }}
+    CI_USER={{ quote(user) }}
+    SECRET={{ quote(secret) }}
+    [[ -z "$CI_USER" ]] && CI_USER="${BUCKET}-ci"
+    for pair in "--bucket:$BUCKET" "--repo:$REPO" "--endpoint:$ENDPOINT"; do
+        if [[ -z "${pair#*:}" ]]; then
+            echo "Error: ${pair%%:*} is required." >&2
+            exit 1
+        fi
+    done
+    NS=$(just minio _resolve-namespace --namespace {{ quote(namespace) }} --stack {{ quote(stack) }})
+
+    ROOT_USER=$(kubectl get secret "$SECRET" -n "$NS" -o jsonpath='{.data.rootUser}' | base64 -d)
+    ROOT_PASS=$(kubectl get secret "$SECRET" -n "$NS" -o jsonpath='{.data.rootPassword}' | base64 -d)
+    if [[ -z "$ROOT_USER" || -z "$ROOT_PASS" ]]; then
+        echo "Error: could not read root credentials from Secret '$SECRET' in '$NS'." >&2
+        exit 1
+    fi
+
+    # Root credentials go to mc through the public endpoint in a throwaway
+    # MC_CONFIG_DIR. The probe path starts with _verify/ so it never collides
+    # with a release path.
+    MC_CONFIG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mc-config.XXXXXX")"
+    export MC_CONFIG_DIR
+    PROBE="_verify/probe-$(date -u +%Y%m%d%H%M%S).js"
+    cleanup() {
+        mc rm --versions --force --recursive "cdn/$BUCKET/_verify/" >/dev/null 2>&1 || true
+        rm -rf "$MC_CONFIG_DIR"
+    }
+    trap cleanup EXIT
+    printf '%s\n%s\n' "$ROOT_USER" "$ROOT_PASS" | mc alias set cdn "$ENDPOINT" --quiet >/dev/null
+    unset ROOT_USER ROOT_PASS
+
+    failed=0
+    check() {
+        if [[ "$2" == "ok" ]]; then echo "ok    $1"; else echo "FAIL  $1 ($3)"; failed=$((failed + 1)); fi
+    }
+
+    echo 'export const probe = 1;' > "$MC_CONFIG_DIR/probe.js"
+    mc cp --attr "Content-Type=application/javascript;Cache-Control=no-store" \
+        "$MC_CONFIG_DIR/probe.js" "cdn/$BUCKET/$PROBE" >/dev/null
+
+    code=$(curl -s -o /dev/null -w '%{http_code}' "$ENDPOINT/$BUCKET/$PROBE")
+    [[ "$code" == "200" ]] && r=ok || r=bad
+    check "anonymous GET of an object returns 200" "$r" "got $code"
+
+    headers=$(curl -s -D - -o /dev/null -H "Origin: https://example.org" "$ENDPOINT/$BUCKET/$PROBE")
+    grep -qi '^content-type: application/javascript' <<<"$headers" && r=ok || r=bad
+    check "content-type is application/javascript" "$r" "header missing"
+    grep -qi '^access-control-allow-origin:' <<<"$headers" && r=ok || r=bad
+    check "CORS answer has access-control-allow-origin" "$r" "header missing"
+
+    code=$(curl -s -o /dev/null -w '%{http_code}' "$ENDPOINT/$BUCKET/")
+    [[ "$code" == "403" ]] && r=ok || r=bad
+    check "anonymous list of the bucket returns 403" "$r" "got $code"
+
+    mc version info "cdn/$BUCKET" 2>/dev/null | grep -qi 'enabled' && r=ok || r=bad
+    check "version history is enabled" "$r" "not enabled"
+
+    if mc admin user info cdn "$CI_USER" --json 2>/dev/null \
+        | jq -e --arg p "${BUCKET}-publish" '.policyName // "" | split(",") | index($p)' >/dev/null; then r=ok; else r=bad; fi
+    check "user $CI_USER has policy ${BUCKET}-publish" "$r" "user or policy missing"
+
+    vars=$(gh variable list -R "$REPO" --json name,value 2>/dev/null || echo '[]')
+    [[ "$(jq -r '.[] | select(.name=="MINIO_ENDPOINT") | .value' <<<"$vars")" == "$ENDPOINT" ]] && r=ok || r=bad
+    check "GitHub variable MINIO_ENDPOINT is $ENDPOINT" "$r" "missing or different"
+    [[ "$(jq -r '.[] | select(.name=="MINIO_BUCKET") | .value' <<<"$vars")" == "$BUCKET" ]] && r=ok || r=bad
+    check "GitHub variable MINIO_BUCKET is $BUCKET" "$r" "missing or different"
+    secrets=$(gh secret list -R "$REPO" --json name -q '.[].name' 2>/dev/null || true)
+    grep -qx MINIO_ACCESS_KEY <<<"$secrets" && grep -qx MINIO_SECRET_KEY <<<"$secrets" && r=ok || r=bad
+    check "GitHub secrets MINIO_ACCESS_KEY and MINIO_SECRET_KEY exist" "$r" "missing"
+
+    if [[ "$failed" -ne 0 ]]; then
+        echo "ERROR: $failed check(s) failed. See reference/minio/cdn-bucket.md#troubleshooting." >&2
+        exit 1
+    fi
+    echo "All checks passed."
