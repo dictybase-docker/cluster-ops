@@ -164,4 +164,20 @@ if MOCK_USER_EXISTS=yes MOCK_USER_POLICY=readwrite \
     just minio verify-cdn-bucket --bucket widgets --repo dictyBase/dcr-widgets \
     --endpoint https://storage.example.org >/dev/null 2>&1; then fail "verify passed without the policy"; fi
 
+# 9. No minio recipe hardcodes a namespace default; every one resolves it.
+if grep -nE '^[a-z][a-z0-9_-]* .*namespace="[^"]+"' just_modules/minio.justfile; then
+    fail "a minio recipe hardcodes a namespace default"
+fi
+for r in deploy import-bucket verify deploy-backup source-secret-value configure-source-secrets configure-restore; do
+    body=$(awk -v r="$r" '$0 ~ "^"r" " {on=1; next} on && /^[^ \t#\[]/ {exit} on' just_modules/minio.justfile)
+    grep -q '_resolve-namespace' <<<"${body}" || fail "$r does not resolve the namespace"
+done
+
+# 10. The namespace comes from properties.namespace, and a mismatch fails.
+[[ "$(PULUMI_STACK=experiments just minio _resolve-namespace)" == "dev" ]] || fail "experiments namespace is not dev"
+[[ "$(PULUMI_STACK=dcr-kube1 just minio _resolve-namespace)" == "prod" ]] || fail "dcr-kube1 namespace is not prod"
+if PULUMI_STACK=experiments just minio _resolve-namespace --namespace prod >/dev/null 2>&1; then
+    fail "a --namespace that does not match the stack config passed"
+fi
+
 echo "minio CDN bucket recipe tests passed"

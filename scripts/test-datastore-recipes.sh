@@ -84,7 +84,7 @@ done
 echo "  exit propagated: PASS"
 
 import_bucket() {
-    just minio import-bucket --bucket media --source-url https://src.example \
+    PULUMI_STACK=dcr-kube1 just minio import-bucket --bucket media --source-url https://src.example \
         --source-user srcuser --source-password srcpass "$@"
 }
 
@@ -116,7 +116,7 @@ echo "  retries: PASS"
 
 echo "=== 5. user values reach the shell quoted ({{ quote() }} rendering) ==="
 : > "${calls}"
-out=$(just minio import-bucket --bucket 'we"ird$(echo INJ)' --secret 'sec"ret' \
+out=$(PULUMI_STACK=dcr-kube1 just minio import-bucket --bucket 'we"ird$(echo INJ)' --secret 'sec"ret' \
     --source-url https://src.example --source-user srcuser --source-password srcpass 2>&1) \
     || fail "import-bucket broke on shell metacharacters in flags: ${out}"
 grep -qF 'minio_dst/we"ird$(echo INJ)' "${calls}" \
@@ -145,10 +145,11 @@ echo "  percent-encoding: PASS"
 echo "=== 8. verify recipes delegate to Go preflight and exit cleanly ==="
 for module in minio redis nats postgres arangodb; do
     : > "${calls}"
-    out=$(just "${module}" verify 2>&1) || fail "${module} verify failed: ${out}"
+    # minio resolves its namespace from the stack config, so it needs a stack.
+    out=$(PULUMI_STACK=dcr-kube1 just "${module}" verify 2>&1) || fail "${module} verify failed: ${out}"
     grep -q -- "preflight ${module}" "${calls}" \
         || fail "${module} verify did not call preflight ${module}: $(cat "${calls}")"
-    if MOCK_GO_EXIT=1 just "${module}" verify >/dev/null 2>&1; then
+    if PULUMI_STACK=dcr-kube1 MOCK_GO_EXIT=1 just "${module}" verify >/dev/null 2>&1; then
         fail "${module} verify exited 0 although preflight failed"
     fi
 done

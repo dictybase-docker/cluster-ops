@@ -52,18 +52,17 @@ check-pool pool="database" node_count="3":
 # Usage: just minio deploy --root-user <user> --root-password <pw> [--namespace <ns>] [--stack <name>] [--retries <n>] [--interval <s>]
 [arg("root_user", long="root-user", short="u", help="MinIO root user (required; stored encrypted as properties.secret.userName)")]
 [arg("root_password", long="root-password", short="p", help="MinIO root password (required; stored encrypted as properties.secret.password)")]
-[arg("namespace", long="namespace", short="n", help="Namespace MinIO is installed into")]
+[arg("namespace", long="namespace", short="n", help="Namespace (defaults to properties.namespace; a mismatch fails)")]
 [arg("stack", long="stack", short="s", help="Pulumi stack name (defaults to PULUMI_STACK; no dev fallback)")]
 [arg("retries", long="retries", short="r", help="Readiness probe attempts (default 60)")]
 [arg("interval", long="interval", short="i", help="Seconds between probes (default 10)")]
 [group('minio')]
 [no-cd]
-deploy root_user root_password namespace="prod" stack="" retries="60" interval="10":
+deploy root_user root_password namespace="" stack="" retries="60" interval="10":
     #!/usr/bin/env bash
     set -euo pipefail
 
     FOLDER="minio"
-    NS="{{ namespace }}"
     ROOT_USER={{ quote(root_user) }}
     ROOT_PASSWORD={{ quote(root_password) }}
 
@@ -73,6 +72,7 @@ deploy root_user root_password namespace="prod" stack="" retries="60" interval="
     fi
 
     STACK=$(just minio _require-stack --stack "{{ stack }}")
+    NS=$(just minio _resolve-namespace --namespace {{ quote(namespace) }} --stack "$STACK")
 
     echo "Deploying $FOLDER (stack '$STACK') into namespace '$NS'..."
     just gcp-pulumi ensure-stack --folder "$FOLDER" --stack "$STACK"
@@ -107,19 +107,20 @@ deploy root_user root_password namespace="prod" stack="" retries="60" interval="
 # its anonymous bucket policy (mc anonymous get-json / set-json).
 # Source credentials are explicit flags; target credentials are read from the
 # in-cluster Secret. Re-runnable — mc mirror only copies what changed.
-# Usage: just minio import-bucket --bucket <name> --source-url <url> --source-user <user> --source-password <pw> [--namespace <ns>] [--secret <name>] [--remove] [--policy-only]
+# Usage: just minio import-bucket --bucket <name> --source-url <url> --source-user <user> --source-password <pw> [--namespace <ns>] [--stack <name>] [--secret <name>] [--remove] [--policy-only]
 [arg("bucket", long="bucket", short="b", help="Bucket name (must exist at the source; created here if missing)")]
 [arg("source_url", long="source-url", short="s", help="Source S3 endpoint URL, e.g. https://storage.source.example:9000")]
 [arg("source_user", long="source-user", short="u", help="Source access key")]
 [arg("source_password", long="source-password", short="p", help="Source secret key")]
-[arg("namespace", long="namespace", short="n", help="Namespace MinIO runs in")]
+[arg("namespace", long="namespace", short="n", help="Namespace (defaults to properties.namespace; a mismatch fails)")]
+[arg("stack", long="stack", help="Pulumi stack name (defaults to PULUMI_STACK)")]
 [arg("secret", long="secret", short="e", help="Secret holding this MinIO's root credentials")]
 [arg("remove", long="remove", help="Pass --remove to mc mirror (deletes target objects missing at source; default OFF)")]
 [arg("retries", long="retries", short="r", help="Mirror attempts before giving up (default 5); each attempt resumes where the last stopped")]
 [arg("policy_only", long="policy-only", help="Pass 'yes' to copy only the anonymous bucket policy when objects are already mirrored")]
 [group('minio')]
 [no-cd]
-import-bucket bucket source_url source_user source_password namespace="prod" secret="minio-root" remove="no" retries="5" policy_only="no":
+import-bucket bucket source_url source_user source_password namespace="" stack="" secret="minio-root" remove="no" retries="5" policy_only="no":
     #!/usr/bin/env bash
     set -euo pipefail
 
@@ -127,7 +128,6 @@ import-bucket bucket source_url source_user source_password namespace="prod" sec
     SRC_URL={{ quote(source_url) }}
     SRC_USER={{ quote(source_user) }}
     SRC_PASSWORD={{ quote(source_password) }}
-    NS={{ quote(namespace) }}
     SECRET={{ quote(secret) }}
 
     for v in "$BUCKET" "$SRC_URL" "$SRC_USER" "$SRC_PASSWORD"; do
@@ -136,6 +136,7 @@ import-bucket bucket source_url source_user source_password namespace="prod" sec
             exit 1
         fi
     done
+    NS=$(just minio _resolve-namespace --namespace {{ quote(namespace) }} --stack {{ quote(stack) }})
 
     USER_KEY=$(kubectl get secret "$SECRET" -n "$NS" -o jsonpath='{.data.rootUser}' | base64 -d)
     PASS_KEY=$(kubectl get secret "$SECRET" -n "$NS" -o jsonpath='{.data.rootPassword}' | base64 -d)
@@ -223,20 +224,22 @@ import-bucket bucket source_url source_user source_password namespace="prod" sec
     unset USER_ENC PASS_ENC BUCKET REMOVE_FLAG RETRIES POLICY_ONLY
 
 # Post-install check: pool, pod, PVC, Service, Secret. Exits non-zero on failure.
-# Usage: just minio verify [--namespace <ns>] [--secret <name>] [--pool <label>] [--node-count <n>]
-[arg("namespace", long="namespace", short="n", help="Namespace MinIO runs in")]
+# Usage: just minio verify [--namespace <ns>] [--stack <name>] [--secret <name>] [--pool <label>] [--node-count <n>]
+[arg("namespace", long="namespace", short="n", help="Namespace (defaults to properties.namespace; a mismatch fails)")]
+[arg("stack", long="stack", short="s", help="Pulumi stack name (defaults to PULUMI_STACK)")]
 [arg("secret", long="secret", short="e", help="Root credentials Secret name")]
 [arg("pool", long="pool", short="p", help="Value of the node label 'pool' (default database)")]
 [arg("node_count", long="node-count", short="c", help="Expected node count in that pool (default 3)")]
 [group('minio')]
 [no-cd]
-verify namespace="prod" secret="minio-root" pool="database" node_count="3":
+verify namespace="" stack="" secret="minio-root" pool="database" node_count="3":
     #!/usr/bin/env bash
     set -euo pipefail
 
+    NS=$(just minio _resolve-namespace --namespace {{ quote(namespace) }} --stack {{ quote(stack) }})
     set +e
     out=$(go run ./cmd/cluster-ops preflight minio \
-        --namespace {{ quote(namespace) }} --secret {{ quote(secret) }} \
+        --namespace "$NS" --secret {{ quote(secret) }} \
         --pool {{ quote(pool) }} --node-count {{ quote(node_count) }})
     code=$?
     set -e
@@ -497,23 +500,23 @@ configure-backup-secrets restic_password setup_sa="true" gcs_project="" gcs_key_
 
 # Deploy the MinIO backup bucket, daily CronJob (01:30), and immediate Job.
 # Usage: just minio deploy-backup [--namespace <ns>] [--stack <name>] [--retries <n>] [--interval <s>]
-[arg("namespace", long="namespace", short="n", help="Namespace the backup Job runs in")]
+[arg("namespace", long="namespace", short="n", help="Namespace (defaults to properties.namespace; a mismatch fails)")]
 [arg("stack", long="stack", short="s", help="Pulumi stack name (defaults to PULUMI_STACK)")]
 [arg("retries", long="retries", short="r", help="Job probe attempts (default 90)")]
 [arg("interval", long="interval", short="i", help="Seconds between probes (default 10)")]
 [group('minio')]
 [no-cd]
-deploy-backup namespace="prod" stack="" retries="90" interval="10":
+deploy-backup namespace="" stack="" retries="90" interval="10":
     #!/usr/bin/env bash
     set -euo pipefail
 
     FOLDER="minio-backup"
-    NS={{ quote(namespace) }}
     JOB="minio-immediate-backup-job"
     CRONJOB="minio-backup-cronjob"
     SOURCE_SECRET="minio-backup-source"
 
     STACK=$(just minio _require-stack --stack {{ quote(stack) }})
+    NS=$(just minio _resolve-namespace --namespace {{ quote(namespace) }} --stack "$STACK")
 
     just gcp-pulumi ensure-stack --folder "$FOLDER" --stack "$STACK"
 
@@ -567,21 +570,22 @@ deploy-backup namespace="prod" stack="" retries="90" interval="10":
 
 # Print a Secret value from the active (source) cluster environment.
 # Defaults to the restic repository password in Secret `minio-backup-auth`.
-# Usage: just minio source-secret-value [--namespace <ns>] [--secret <name>] [--key <key>]
-[arg("namespace", long="namespace", short="n", help="Namespace containing the Secret (default prod)")]
+# Usage: just minio source-secret-value [--namespace <ns>] [--stack <name>] [--secret <name>] [--key <key>]
+[arg("namespace", long="namespace", short="n", help="Namespace (defaults to properties.namespace; a mismatch fails)")]
+[arg("stack", long="stack", help="Pulumi stack name (defaults to PULUMI_STACK)")]
 [arg("secret", long="secret", short="s", help="Secret name (default minio-backup-auth)")]
 [arg("key", long="key", short="k", help="Secret data key (default resticPass)")]
 [group('minio')]
 [no-cd]
-source-secret-value namespace="prod" secret="minio-backup-auth" key="resticPass":
+source-secret-value namespace="" stack="" secret="minio-backup-auth" key="resticPass":
     #!/usr/bin/env bash
     set -euo pipefail
 
-    NS={{ quote(namespace) }}
+    NS=$(just minio _resolve-namespace --namespace {{ quote(namespace) }} --stack {{ quote(stack) }})
     SECRET={{ quote(secret) }}
     KEY={{ quote(key) }}
-    if [[ -z "$NS" || -z "$SECRET" || -z "$KEY" ]]; then
-        echo "Error: --namespace, --secret and --key must be non-empty." >&2
+    if [[ -z "$SECRET" || -z "$KEY" ]]; then
+        echo "Error: --secret and --key must be non-empty." >&2
         exit 1
     fi
     if [[ -z "${CLUSTER_ENV:-}" || -z "${CLUSTER_NAME:-}" || \
@@ -672,16 +676,15 @@ grant-source-bucket-reader bucket="" source_project="" sa_name="minio-restic-rea
 [arg("gcs_key_file", long="gcs-key-file", short="f", help="Path to the SOURCE service account JSON key (required)")]
 [arg("key_name", long="key-name", short="k", help="Data key the JSON is stored under inside the Secret")]
 [arg("secret_name", long="secret-name", short="e", help="Name of the source Secret")]
-[arg("namespace", long="namespace", short="n", help="Namespace the Secret is created in")]
+[arg("namespace", long="namespace", short="n", help="Namespace (defaults to properties.namespace; a mismatch fails)")]
 [arg("stack", long="stack", short="s", help="Pulumi stack name (defaults to PULUMI_STACK)")]
 [group('minio')]
 [no-cd]
-configure-source-secrets restic_password gcs_project gcs_key_file key_name="gcsCredentials" secret_name="minio-backup-source" namespace="prod" stack="":
+configure-source-secrets restic_password gcs_project gcs_key_file key_name="gcsCredentials" secret_name="minio-backup-source" namespace="" stack="":
     #!/usr/bin/env bash
     set -euo pipefail
 
     FOLDER="minio-backup-secrets"
-    NS={{ quote(namespace) }}
     RESTIC_PASSWORD={{ quote(restic_password) }}
     GCS_PROJECT={{ quote(gcs_project) }}
     KEY_FILE={{ quote(gcs_key_file) }}
@@ -697,6 +700,7 @@ configure-source-secrets restic_password gcs_project gcs_key_file key_name="gcsC
         exit 1
     fi
     KEY_FILE=$(cd "$(dirname "$KEY_FILE")" && pwd)/$(basename "$KEY_FILE")
+    NS=$(just minio _resolve-namespace --namespace {{ quote(namespace) }} --stack {{ quote(stack) }})
 
     if ! kubectl get namespace "$NS" >/dev/null 2>&1; then
         echo "Error: namespace '$NS' does not exist." >&2
@@ -723,7 +727,7 @@ configure-source-secrets restic_password gcs_project gcs_key_file key_name="gcsC
 
 # Configure the minio-restore stack for a same-cluster DR restore.
 # Usage: just minio configure-restore [--namespace <ns>] [--server <svc>] [--restore-id <id>] [--snapshot <snap>] [--s3-bucket <name>] [--overwrite <yes|no>] [--stack <name>]
-[arg("namespace", long="namespace", short="n", help="Target namespace (default prod)")]
+[arg("namespace", long="namespace", short="n", help="Namespace (defaults to properties.namespace; a mismatch fails)")]
 [arg("server", long="server", short="v", help="MinIO Service name (default minio)")]
 [arg("restore_id", long="restore-id", short="i", help="DNS-1123 restore id (default drill-<UTC timestamp>)")]
 [arg("snapshot", long="snapshot", short="p", help="Restic snapshot id or 'latest' (default latest)")]
@@ -732,12 +736,11 @@ configure-source-secrets restic_password gcs_project gcs_key_file key_name="gcsC
 [arg("stack", long="stack", short="s", help="Pulumi stack name (defaults to PULUMI_STACK)")]
 [group('minio')]
 [no-cd]
-configure-restore namespace="prod" server="minio" restore_id="" snapshot="latest" s3_bucket="" overwrite="yes" stack="":
+configure-restore namespace="" server="minio" restore_id="" snapshot="latest" s3_bucket="" overwrite="yes" stack="":
     #!/usr/bin/env bash
     set -euo pipefail
 
     FOLDER="minio-restore"
-    NAMESPACE={{ quote(namespace) }}
     SERVER={{ quote(server) }}
     RESTORE_ID={{ quote(restore_id) }}
     SNAPSHOT={{ quote(snapshot) }}
@@ -755,6 +758,7 @@ configure-restore namespace="prod" server="minio" restore_id="" snapshot="latest
     esac
 
     STACK=$(just minio _require-stack --stack {{ quote(stack) }})
+    NAMESPACE=$(just minio _resolve-namespace --namespace {{ quote(namespace) }} --stack "$STACK")
 
     if [[ -z "$RESTORE_ID" ]]; then
         RESTORE_ID="drill-$(date -u +%Y%m%d-%H%M%S)"
