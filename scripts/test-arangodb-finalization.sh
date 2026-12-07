@@ -18,6 +18,20 @@ if [[ "${1:-}" == "arangodb" && "${2:-}" == "_require-stack" ]]; then
     printf '%s\n' dcr-kube1
     exit 0
 fi
+if [[ "${1:-}" == "arangodb" && "${2:-}" == "_resolve-namespace" ]]; then
+    ns="prod"
+    shift 2
+    while [[ $# -gt 0 ]]; do
+        if [[ "$1" == "--namespace" && -n "${2:-}" ]]; then
+            ns="$2"
+            shift 2
+        else
+            shift
+        fi
+    done
+    printf '%s\n' "$ns"
+    exit 0
+fi
 printf '%s\n' "$*" >> "$MOCK_JUST_CALLS"
 MOCK_JUST
 chmod +x "$tmp/bin/just"

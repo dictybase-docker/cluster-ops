@@ -211,7 +211,7 @@ chmod +x "${mock_bin}/kubectl"
 kubeconfig_tmp="${tmp}/kubeconfig.yaml"
 printf 'apiVersion: v1\nkind: Config\n' > "${kubeconfig_tmp}"
 
-out=$(KUBECONFIG="${kubeconfig_tmp}" just arangodb collection-counts 2>&1) \
+out=$(PULUMI_STACK=dcr-kube1 KUBECONFIG="${kubeconfig_tmp}" just arangodb collection-counts 2>&1) \
     || fail "collection-counts default run failed: ${out}"
 grep -q -- "forward run --kubeconfig ${kubeconfig_tmp} --ns prod --svc arangodb --remote-port 8529" "${calls}" \
     || fail "collection-counts did not invoke forward run: $(cat "${calls}")"
@@ -220,7 +220,7 @@ grep -q -- "forward run --kubeconfig ${kubeconfig_tmp} --ns prod --svc arangodb 
 
 : > "${calls}"
 : > "${curl_log}"
-out2=$(KUBECONFIG="${kubeconfig_tmp}" just arangodb collection-counts --databases stock --databases order 2>&1) \
+out2=$(PULUMI_STACK=dcr-kube1 KUBECONFIG="${kubeconfig_tmp}" just arangodb collection-counts --databases stock --databases order 2>&1) \
     || fail "collection-counts filtered run failed: ${out2}"
 [ "$(grep -c '^=== Database:' <<< "${out2}")" = "2" ] \
     || fail "expected 2 database sections, got:\n${out2}"
@@ -228,5 +228,16 @@ grep -q '^=== Database: stock ===' <<< "${out2}" || fail "stock missing"
 grep -q '^=== Database: order ===' <<< "${out2}" || fail "order missing"
 rm -f "${mock_bin}/curl"
 echo "  arangodb collection-counts: PASS"
+
+echo "=== arangodb namespace resolution: no hardcoded defaults, resolves from stack config ==="
+if grep -nE '^[a-zA-Z0-9_-]+ .*(namespace|operator_namespace)="[^"]+"' just_modules/arangodb.justfile; then
+    fail "an arangodb recipe hardcodes a namespace default"
+fi
+[[ "$(PULUMI_STACK=experiments just arangodb _resolve-namespace)" == "dev" ]] || fail "experiments arangodb namespace is not dev"
+[[ "$(PULUMI_STACK=dcr-kube1 just arangodb _resolve-namespace)" == "prod" ]] || fail "dcr-kube1 arangodb namespace is not prod"
+if PULUMI_STACK=experiments just arangodb _resolve-namespace --namespace prod >/dev/null 2>&1; then
+    fail "arangodb _resolve-namespace accepted mismatched --namespace"
+fi
+echo "  arangodb namespace resolution: PASS"
 
 echo "datastore recipe contract tests PASSED"

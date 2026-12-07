@@ -3,10 +3,14 @@
 # Discovers the arangodb-single-* service name in a namespace
 [group('arangodb')]
 [no-cd]
-_discover-arango-svc namespace="dev":
+_discover-arango-svc namespace="":
     #!/usr/bin/env bash
     set -euo pipefail
-    SVC=$(kubectl get svc -n {{ quote(namespace) }} --no-headers \
+    NS={{ quote(namespace) }}
+    if [[ -z "$NS" ]]; then
+        NS=$(just arangodb _resolve-namespace)
+    fi
+    SVC=$(kubectl get svc -n "$NS" --no-headers \
         -o custom-columns=":metadata.name" \
         | grep "^arangodb-single-" | head -n1)
     if [[ -z "$SVC" ]]; then
@@ -34,6 +38,55 @@ _require-stack stack="":
         exit 1
     fi
     echo "$STACK"
+
+# Resolve the ArangoDB namespace from properties.namespace of the stack config.
+# Checks --folder first if given; otherwise probes arangodb-cluster,
+# arangodb-single, arangodb-backup, and create-arangodb-databases in order.
+# An explicit --namespace that does not match the stack config fails.
+# Usage: NS=$(just arangodb _resolve-namespace [--namespace <ns>] [--stack <name>] [--folder <dir>])
+[private]
+[arg("namespace", long="namespace", short="n", help="Namespace (defaults to properties.namespace; a mismatch fails)")]
+[arg("stack", long="stack", short="s", help="Pulumi stack name (defaults to PULUMI_STACK)")]
+[arg("folder", long="folder", short="f", help="Pulumi project folder to read properties.namespace from (optional)")]
+[no-cd]
+_resolve-namespace namespace="" stack="" folder="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    WANT_NS={{ quote(namespace) }}
+    FOLDER={{ quote(folder) }}
+    STACK=$(just arangodb _require-stack --stack {{ quote(stack) }})
+    CFG=""
+    PROJECT=""
+    if [[ -n "$FOLDER" ]]; then
+        CFG="$FOLDER/Pulumi.$STACK.yaml"
+        if [[ ! -f "$CFG" ]]; then
+            echo "Error: $CFG does not exist — pass --stack or enter 'just cluster-env'." >&2
+            exit 1
+        fi
+        PROJECT=$(yq -r '.name' "$FOLDER/Pulumi.yaml")
+    else
+        for cand in arangodb-cluster arangodb-single arangodb-backup create-arangodb-databases; do
+            if [[ -f "$cand/Pulumi.$STACK.yaml" ]]; then
+                CFG="$cand/Pulumi.$STACK.yaml"
+                PROJECT=$(yq -r '.name' "$cand/Pulumi.yaml")
+                break
+            fi
+        done
+        if [[ -z "$CFG" ]]; then
+            echo "Error: no ArangoDB stack config found for stack '$STACK' — pass --stack or enter 'just cluster-env'." >&2
+            exit 1
+        fi
+    fi
+    NS=$(yq -r ".config.\"$PROJECT:properties\".namespace // \"\"" "$CFG")
+    if [[ -z "$NS" ]]; then
+        echo "Error: properties.namespace is not set in $CFG." >&2
+        exit 1
+    fi
+    if [[ -n "$WANT_NS" && "$WANT_NS" != "$NS" ]]; then
+        echo "Error: --namespace '$WANT_NS' does not match properties.namespace '$NS' in $CFG." >&2
+        exit 1
+    fi
+    echo "$NS"
 
 # Wait until at least <count> pods matching a selector are Running with every
 # container ready, or time out.
@@ -152,11 +205,12 @@ _wait-job namespace job retries="90" interval="10":
 [arg("output_dir", long="output-dir", short="o", help="Output directory")]
 [group('arangodb')]
 [no-cd]
-dump-remote-db db_name output_dir="scratch" namespace="dev" service="arangodb" image_tag="3.11.6":
+dump-remote-db db_name output_dir="scratch" namespace="" stack="" service="arangodb" image_tag="3.11.6":
     #!/usr/bin/env bash
     set -euo pipefail
 
     # Configuration
+    NS=$(just arangodb _resolve-namespace --namespace {{ quote(namespace) }} --stack {{ quote(stack) }})
     REMOTE_PORT=8529
     TIMESTAMP=$(date +%Y%m%d-%H%M%S)
     DUMP_DIR="{{ output_dir }}/{{ db_name }}-${TIMESTAMP}"
@@ -225,10 +279,11 @@ dump-remote-db db_name output_dir="scratch" namespace="dev" service="arangodb" i
 [arg("namespace", long="namespace", short="n", help="Kubernetes namespace")]
 [group('arangodb')]
 [no-cd]
-list-restic-snapshots bucket="restic-arangodb-backup-dcr-experiments" namespace="dev" latest="7":
+list-restic-snapshots bucket="restic-arangodb-backup-dcr-experiments" namespace="" stack="" latest="7":
     #!/usr/bin/env bash
     set -euo pipefail
 
+    NS=$(just arangodb _resolve-namespace --namespace {{ quote(namespace) }} --stack {{ quote(stack) }})
     KUBECONFIG_FILE=$(mktemp -t kubeconfig-XXXXXX)
     GCS_CREDS_FILE=$(mktemp -t gcs-creds-XXXXXX)
 
@@ -269,10 +324,11 @@ list-restic-snapshots bucket="restic-arangodb-backup-dcr-experiments" namespace=
 [arg("output_dir", long="output-dir", short="o", help="Output directory")]
 [group('arangodb')]
 [no-cd]
-restore-latest-snapshot bucket="restic-arangodb-backup-dcr-experiments" namespace="dev" output_dir="scratch":
+restore-latest-snapshot bucket="restic-arangodb-backup-dcr-experiments" namespace="" stack="" output_dir="scratch":
     #!/usr/bin/env bash
     set -euo pipefail
 
+    NS=$(just arangodb _resolve-namespace --namespace {{ quote(namespace) }} --stack {{ quote(stack) }})
     KUBECONFIG_FILE=$(mktemp -t kubeconfig-XXXXXX)
     GCS_CREDS_FILE=$(mktemp -t gcs-creds-XXXXXX)
 
@@ -314,10 +370,11 @@ restore-latest-snapshot bucket="restic-arangodb-backup-dcr-experiments" namespac
 [arg("cluster_name", long="cluster-name", short="c", help="k3d cluster name")]
 [group('arangodb')]
 [no-cd]
-restore-local-arangodb input_dir="scratch/arangodump" namespace="dev" image_tag="3.11.6" cluster_name=`echo ${K3D_CLUSTER_NAME:-k3d-dev-cluster}`:
+restore-local-arangodb input_dir="scratch/arangodump" namespace="" stack="" image_tag="3.11.6" cluster_name=`echo ${K3D_CLUSTER_NAME:-k3d-dev-cluster}`:
     #!/usr/bin/env bash
     set -euo pipefail
 
+    NS=$(just arangodb _resolve-namespace --namespace "$NS" --stack {{ quote(stack) }})
     REMOTE_PORT=8529
     KUBECONFIG_FILE=$(mktemp -t k3d-kubeconfig-XXXXXX)
     JWT_FILE=$(mktemp -t arangodb-jwt-XXXXXX)
@@ -339,15 +396,15 @@ restore-local-arangodb input_dir="scratch/arangodump" namespace="dev" image_tag=
     export KUBECONFIG="$KUBECONFIG_FILE"
 
     echo "Reading desired root password from 'arangodb-pass' secret..."
-    NEW_ROOT_PASS=$(kubectl get secret arangodb-pass -n {{ quote(namespace) }} \
+    NEW_ROOT_PASS=$(kubectl get secret arangodb-pass -n "$NS" \
         -o jsonpath='{.data.password}' | base64 -d)
     if [[ -z "$NEW_ROOT_PASS" ]]; then
         echo "Error: 'arangodb-pass' secret has an empty password field."
         exit 1
     fi
 
-    echo "Discovering ArangoDB service in namespace '{{ namespace }}'..."
-    ARANGO_SVC=$(just arangodb _discover-arango-svc {{ quote(namespace) }})
+    echo "Discovering ArangoDB service in namespace '$NS'..."
+    ARANGO_SVC=$(just arangodb _discover-arango-svc "$NS")
     echo "Found service: $ARANGO_SVC"
 
     # Docker networking set by just os() at parse time — no runtime uname needed
@@ -360,7 +417,7 @@ restore-local-arangodb input_dir="scratch/arangodump" namespace="dev" image_tag=
     fi
 
     echo "Fetching operator JWT secret for superuser access..."
-    kubectl get secret arangodb-jwt -n {{ quote(namespace) }} \
+    kubectl get secret arangodb-jwt -n "$NS" \
         -o jsonpath='{.data.token}' | base64 -d > "$JWT_FILE"
 
     # The Go forward picks a free local port and exports FORWARD_PORT to the
@@ -368,7 +425,7 @@ restore-local-arangodb input_dir="scratch/arangodump" namespace="dev" image_tag=
     export NEW_ROOT_PASS ARANGO_IMAGE={{ quote(image_tag) }} DUMP_DIR JWT_FILE DOCKER_NET_FLAGS
     echo "Restoring databases from '{{ input_dir }}'..."
     go run ./cmd/cluster-ops forward run \
-        --ns {{ quote(namespace) }} --svc "$ARANGO_SVC" --remote-port $REMOTE_PORT -- \
+        --ns "$NS" --svc "$ARANGO_SVC" --remote-port $REMOTE_PORT -- \
         bash -c 'docker run --rm "$DOCKER_NET_FLAGS" \
             -v "${DUMP_DIR}:/dump" \
             -v "${JWT_FILE}:/jwt.secret:ro" \
@@ -465,14 +522,14 @@ deploy-local-arangodb stack="local" storage_size="20Gi" cluster_name=`echo ${K3D
 [arg("secret", long="secret", short="c", help="Root password Secret name")]
 [group('arangodb')]
 [no-cd]
-adopt-single stack="" namespace="dev" secret="arangodb-pass":
+adopt-single stack="" namespace="" secret="arangodb-pass":
     #!/usr/bin/env bash
     set -euo pipefail
 
     FOLDER="arangodb-single"
-    NS={{ quote(namespace) }}
     SECRET_NAME={{ quote(secret) }}
     STACK=$(just arangodb _require-stack --stack {{ quote(stack) }})
+    NS=$(just arangodb _resolve-namespace --namespace {{ quote(namespace) }} --stack "$STACK" --folder "$FOLDER")
 
     if [[ -z "${PULUMI_GCP_CREDENTIALS:-}" || ! -r "$PULUMI_GCP_CREDENTIALS" ]]; then
         echo "Error: PULUMI_GCP_CREDENTIALS must point to a readable credential file." >&2
@@ -834,15 +891,18 @@ _remove-pvcs namespace:
 # Usage: just arangodb _report-clean --namespace <ns> [--delete-pvcs yes] [--operator-namespace <ns>]
 [arg("namespace", long="namespace", short="n", help="Namespace that held the ArangoDeployment")]
 [arg("delete_pvcs", long="delete-pvcs", pattern="yes|no", help="Whether leftover PVCs are a failure")]
-[arg("operator_namespace", long="operator-namespace", help="Namespace that held the operator (default prod)")]
+[arg("operator_namespace", long="operator-namespace", help="Namespace that held the operator (defaults to --namespace)")]
 [group('arangodb')]
 [no-cd]
-_report-clean namespace delete_pvcs="no" operator_namespace="prod":
+_report-clean namespace delete_pvcs="no" operator_namespace="":
     #!/usr/bin/env bash
     set -euo pipefail
 
     NS="{{ namespace }}"
     OP_NS="{{ operator_namespace }}"
+    if [[ -z "$OP_NS" ]]; then
+        OP_NS="$NS"
+    fi
     DELETE_PVCS="{{ delete_pvcs }}"
 
     count_kind() {
@@ -909,15 +969,18 @@ _report-clean namespace delete_pvcs="no" operator_namespace="prod":
 [arg("stack", long="stack", short="s", help="Pulumi stack name (defaults to PULUMI_STACK)")]
 [arg("retries", long="retries", short="r", help="Probe attempts per wait (default 36)")]
 [arg("interval", long="interval", short="i", help="Seconds between probes (default 5)")]
-[arg("operator_namespace", long="operator-namespace", help="Namespace that holds the operator (default prod)")]
+[arg("operator_namespace", long="operator-namespace", help="Namespace that holds the operator (defaults to --namespace)")]
 [group('arangodb')]
 [no-cd]
-teardown namespace delete_pvcs="no" stack="" retries="36" interval="5" operator_namespace="prod":
+teardown namespace delete_pvcs="no" stack="" retries="36" interval="5" operator_namespace="":
     #!/usr/bin/env bash
     set -euo pipefail
 
     NS="{{ namespace }}"
     OP_NS="{{ operator_namespace }}"
+    if [[ -z "$OP_NS" ]]; then
+        OP_NS="$NS"
+    fi
     DELETE_PVCS="{{ delete_pvcs }}"
     STACK="{{ stack }}"
     RETRIES="{{ retries }}"
@@ -973,7 +1036,7 @@ teardown namespace delete_pvcs="no" stack="" retries="36" interval="5" operator_
 [arg("interval", long="interval", short="i", help="Seconds between probes (default 10)")]
 [group('arangodb')]
 [no-cd]
-deploy-operator stack="" namespace="prod" retries="60" interval="10":
+deploy-operator stack="" namespace="" retries="60" interval="10":
     #!/usr/bin/env bash
     set -euo pipefail
 
@@ -984,10 +1047,11 @@ deploy-operator stack="" namespace="prod" retries="60" interval="10":
     # The program takes the release namespace from the namespace-bootstrap
     # stack's appNamespace export — refuse to wait on anything else.
     BOOT_NS=$(pulumi -C namespace-bootstrap stack output appNamespace --stack "$STACK")
-    if [[ "$NS" != "$BOOT_NS" ]]; then
+    if [[ -n "$NS" && "$NS" != "$BOOT_NS" ]]; then
         echo "Error: --namespace '$NS' does not match the namespace-bootstrap export '$BOOT_NS' — the operator cannot deploy there." >&2
         exit 1
     fi
+    NS="$BOOT_NS"
 
     echo "Deploying $FOLDER (stack '$STACK') into namespace '$NS'..."
     just gcp-pulumi ensure-stack --folder "$FOLDER" --stack "$STACK"
@@ -1016,14 +1080,13 @@ deploy-operator stack="" namespace="prod" retries="60" interval="10":
 [arg("interval", long="interval", short="i", help="Seconds between probes (default 10)")]
 [group('arangodb')]
 [no-cd]
-deploy-cluster root_password namespace="prod" stack="" members="9" retries="90" interval="10":
+deploy-cluster root_password namespace="" stack="" members="9" retries="90" interval="10":
     #!/usr/bin/env bash
     set -euo pipefail
 
     RETRIES={{ quote(retries) }}
     INTERVAL={{ quote(interval) }}
     FOLDER="arangodb-cluster"
-    NS="{{ namespace }}"
     ROOT_PASSWORD={{ quote(root_password) }}
 
     if [[ -z "$ROOT_PASSWORD" ]]; then
@@ -1032,6 +1095,7 @@ deploy-cluster root_password namespace="prod" stack="" members="9" retries="90" 
     fi
 
     STACK=$(just arangodb _require-stack --stack "{{ stack }}")
+    NS=$(just arangodb _resolve-namespace --namespace {{ quote(namespace) }} --stack "$STACK" --folder "$FOLDER")
 
     echo "Deploying $FOLDER (stack '$STACK') into namespace '$NS'..."
     just gcp-pulumi ensure-stack --folder "$FOLDER" --stack "$STACK"
@@ -1068,15 +1132,15 @@ deploy-cluster root_password namespace="prod" stack="" members="9" retries="90" 
 [arg("interval", long="interval", short="i", help="Seconds between probes (default 10)")]
 [group('arangodb')]
 [no-cd]
-update-cluster namespace="prod" stack="" members="9" retries="90" interval="10":
+update-cluster namespace="" stack="" members="9" retries="90" interval="10":
     #!/usr/bin/env bash
     set -euo pipefail
 
     RETRIES={{ quote(retries) }}
     INTERVAL={{ quote(interval) }}
     FOLDER="arangodb-cluster"
-    NS="{{ namespace }}"
     STACK=$(just arangodb _require-stack --stack "{{ stack }}")
+    NS=$(just arangodb _resolve-namespace --namespace {{ quote(namespace) }} --stack "$STACK" --folder "$FOLDER")
 
     echo "Updating $FOLDER (stack '$STACK') in namespace '$NS'..."
     just gcp-pulumi ensure-stack --folder "$FOLDER" --stack "$STACK"
@@ -1132,12 +1196,11 @@ update-cluster namespace="prod" stack="" members="9" retries="90" interval="10":
 [arg("interval", long="interval", short="i", help="Seconds between probes (default 10)")]
 [group('arangodb')]
 [no-cd]
-create-databases app_user app_password namespace="prod" stack="" retries="60" interval="10":
+create-databases app_user app_password namespace="" stack="" retries="60" interval="10":
     #!/usr/bin/env bash
     set -euo pipefail
 
     FOLDER="create-arangodb-databases"
-    NS={{ quote(namespace) }}
     APP_USER={{ quote(app_user) }}
     APP_PASSWORD={{ quote(app_password) }}
 
@@ -1151,6 +1214,7 @@ create-databases app_user app_password namespace="prod" stack="" retries="60" in
     fi
 
     STACK=$(just arangodb _require-stack --stack {{ quote(stack) }})
+    NS=$(just arangodb _resolve-namespace --namespace {{ quote(namespace) }} --stack "$STACK" --folder "$FOLDER")
     STACK_CONFIG="$FOLDER/Pulumi.${STACK}.yaml"
     if [[ ! -f "$STACK_CONFIG" ]]; then
         echo "Error: stack config '$STACK_CONFIG' is missing." >&2
@@ -1204,12 +1268,11 @@ create-databases app_user app_password namespace="prod" stack="" retries="60" in
 [arg("interval", long="interval", short="i", help="Seconds between probes (default 10)")]
 [group('arangodb')]
 [no-cd]
-configure-app-credentials app_user app_password namespace="prod" stack="" retries="60" interval="10":
+configure-app-credentials app_user app_password namespace="" stack="" retries="60" interval="10":
     #!/usr/bin/env bash
     set -euo pipefail
 
     FOLDER="create-arangodb-databases"
-    NS={{ quote(namespace) }}
     APP_USER={{ quote(app_user) }}
     APP_PASSWORD={{ quote(app_password) }}
 
@@ -1221,6 +1284,7 @@ configure-app-credentials app_user app_password namespace="prod" stack="" retrie
         echo "Error: --app-user must not be the root administrator." >&2
         exit 1
     fi
+    NS=$(just arangodb _resolve-namespace --namespace {{ quote(namespace) }} --stack {{ quote(stack) }} --folder "$FOLDER")
     if ! kubectl get namespace "$NS" >/dev/null 2>&1; then
         echo "Error: target namespace '$NS' does not exist." >&2
         exit 1
@@ -1286,12 +1350,12 @@ configure-app-credentials app_user app_password namespace="prod" stack="" retrie
 [arg("stack", long="stack", short="s", help="Pulumi stack name (defaults to PULUMI_STACK; no dev fallback)")]
 [group('arangodb')]
 [no-cd]
-verify-app-credentials namespace="prod" stack="":
+verify-app-credentials namespace="" stack="":
     #!/usr/bin/env bash
     set -euo pipefail
 
-    NS={{ quote(namespace) }}
     STACK=$(just arangodb _require-stack --stack {{ quote(stack) }})
+    NS=$(just arangodb _resolve-namespace --namespace {{ quote(namespace) }} --stack "$STACK" --folder "create-arangodb-databases")
     CONFIG="create-arangodb-databases/Pulumi.${STACK}.yaml"
     CLUSTER_CONFIG="arangodb-cluster/Pulumi.${STACK}.yaml"
     if [[ ! -f "$CONFIG" || ! -f "$CLUSTER_CONFIG" ]]; then
@@ -1714,20 +1778,19 @@ _database-has-collections namespace server database stack:
 # 'arangodb-pass' secret. Required after a cross-project bootstrap restores
 # the source's _users collection, which brings the source's root password.
 # Usage: just arangodb reset-root-password [--namespace <ns>] [--stack <name>] [--retries <n>] [--interval <s>]
-[arg("namespace", long="namespace", short="n", help="Target namespace (default: prod)")]
+[arg("namespace", long="namespace", short="n", help="Namespace (defaults to properties.namespace; a mismatch fails)")]
 [arg("stack", long="stack", short="s", help="Pulumi stack name (defaults to PULUMI_STACK)")]
 [arg("retries", long="retries", short="r", help="Probe attempts (default 60)")]
 [arg("interval", long="interval", short="i", help="Seconds between probes (default 10)")]
 [group('arangodb')]
 [no-cd]
-reset-root-password namespace="prod" stack="" retries="60" interval="10":
+reset-root-password namespace="" stack="" retries="60" interval="10":
     #!/usr/bin/env bash
     set -euo pipefail
 
     FOLDER="reset-root-password"
-    NS={{ quote(namespace) }}
-
     STACK=$(just arangodb _require-stack --stack {{ quote(stack) }})
+    NS=$(just arangodb _resolve-namespace --namespace {{ quote(namespace) }} --stack "$STACK")
     if ! kubectl get namespace "$NS" >/dev/null 2>&1; then
         echo "Error: target namespace '$NS' does not exist." >&2
         exit 1
@@ -1775,13 +1838,13 @@ reset-root-password namespace="prod" stack="" retries="60" interval="10":
 [arg("interval", long="interval", short="t", help="Seconds between probes (default 10)")]
 [group('arangodb')]
 [no-cd]
-finalize-bootstrap app_user app_password namespace="prod" stack="" retries="60" interval="10":
+finalize-bootstrap app_user app_password namespace="" stack="" retries="60" interval="10":
     #!/usr/bin/env bash
     set -euo pipefail
 
     APP_USER={{ quote(app_user) }}
     APP_PASSWORD={{ quote(app_password) }}
-    NS={{ quote(namespace) }}
+    NS=$(just arangodb _resolve-namespace --namespace {{ quote(namespace) }} --stack {{ quote(stack) }})
 
     # Preflight the entire workflow before the first Pulumi config mutation.
     if [[ -z "$APP_USER" || -z "$APP_PASSWORD" ]]; then
@@ -2195,12 +2258,11 @@ source-bucket stack="":
 [arg("stack", long="stack", short="s", help="Pulumi stack name (defaults to PULUMI_STACK; no dev fallback)")]
 [group('arangodb')]
 [no-cd]
-configure-source-secrets restic_password gcs_project gcs_key_file key_name="gcsCredentials" secret_name="dictycr-source" namespace="prod" stack="":
+configure-source-secrets restic_password gcs_project gcs_key_file key_name="gcsCredentials" secret_name="dictycr-source" namespace="" stack="":
     #!/usr/bin/env bash
     set -euo pipefail
 
     FOLDER="source_backup_secrets"
-    NS="{{ namespace }}"
     RESTIC_PASSWORD={{ quote(restic_password) }}
     GCS_PROJECT="{{ gcs_project }}"
     KEY_FILE="{{ gcs_key_file }}"
@@ -2228,6 +2290,7 @@ configure-source-secrets restic_password gcs_project gcs_key_file key_name="gcsC
     fi
 
     STACK=$(just arangodb _require-stack --stack "{{ stack }}")
+    NS=$(just arangodb _resolve-namespace --namespace {{ quote(namespace) }} --stack "$STACK")
 
     just gcp-pulumi ensure-stack --folder "$FOLDER" --stack "$STACK"
     export GOOGLE_APPLICATION_CREDENTIALS="${PULUMI_GCP_CREDENTIALS}"
@@ -2339,17 +2402,17 @@ grant-source-bucket-reader bucket="" source_project="" sa_name="arangodb-restic-
 [arg("interval", long="interval", short="i", help="Seconds between probes (default 10)")]
 [group('arangodb')]
 [no-cd]
-deploy-backup namespace="prod" stack="" retries="90" interval="10":
+deploy-backup namespace="" stack="" retries="90" interval="10":
     #!/usr/bin/env bash
     set -euo pipefail
 
     FOLDER="arangodb-backup"
-    NS="{{ namespace }}"
     JOB="arangodb-backup-job"
     CRONJOB="arangodb-backup-cronjob"
     SOURCE_SECRET="dictycr-source"
 
     STACK=$(just arangodb _require-stack --stack "{{ stack }}")
+    NS=$(just arangodb _resolve-namespace --namespace {{ quote(namespace) }} --stack "$STACK" --folder "$FOLDER")
 
     just gcp-pulumi ensure-stack --folder "$FOLDER" --stack "$STACK"
 
@@ -3265,20 +3328,26 @@ check-pool pool="database" node_count="3":
 # Prints one line per check and exits non-zero if a required check fails.
 # Usage: just arangodb verify [--namespace <ns>] [--operator-namespace <ns>] [--members <n>] [--pool <label>] [--node-count <n>]
 [arg("namespace", long="namespace", short="n", help="Namespace holding the ArangoDeployment")]
-[arg("operator_namespace", long="operator-namespace", help="Namespace holding the operator (default prod; override for custom installs)")]
+[arg("operator_namespace", long="operator-namespace", help="Namespace holding the operator (defaults to the resolved namespace)")]
+[arg("stack", long="stack", short="s", help="Pulumi stack name (defaults to PULUMI_STACK)")]
 [arg("members", long="members", short="m", help="Expected member pod count (default 9)")]
 [arg("pool", long="pool", short="p", help="Value of the node label 'pool' (default database)")]
 [arg("node_count", long="node-count", short="c", help="Expected node count in that pool (default 3)")]
 [group('arangodb')]
 [no-cd]
-verify namespace="prod" operator_namespace="prod" members="9" pool="database" node_count="3":
+verify namespace="" operator_namespace="" stack="" members="9" pool="database" node_count="3":
     #!/usr/bin/env bash
     set -euo pipefail
 
+    NS=$(just arangodb _resolve-namespace --namespace {{ quote(namespace) }} --stack {{ quote(stack) }})
+    OP_NS={{ quote(operator_namespace) }}
+    if [[ -z "$OP_NS" ]]; then
+        OP_NS="$NS"
+    fi
     set +e
     out=$(go run ./cmd/cluster-ops preflight arangodb \
-        --namespace {{ quote(namespace) }} \
-        --operator-namespace {{ quote(operator_namespace) }} \
+        --namespace "$NS" \
+        --operator-namespace "$OP_NS" \
         --members {{ quote(members) }} \
         --pool {{ quote(pool) }} --node-count {{ quote(node_count) }})
     code=$?
@@ -3297,7 +3366,8 @@ verify namespace="prod" operator_namespace="prod" members="9" pool="database" no
 # Pass --databases as a comma- or space-separated list (or repeat --databases)
 # to query one or more specific databases.
 # Usage: just arangodb collection-counts [--namespace <ns>] [--service <svc>] [--port <n>] [--secret <name>] [--user-key <k>] [--pass-key <k>] [--databases <db>...]
-[arg("namespace", long="namespace", short="n", help="Kubernetes namespace holding the Service and Secret (default prod)")]
+[arg("namespace", long="namespace", short="n", help="Namespace (defaults to properties.namespace; a mismatch fails)")]
+[arg("stack", long="stack", help="Pulumi stack name (defaults to PULUMI_STACK)")]
 [arg("service", long="service", short="s", help="Coordinator Service name (default arangodb)")]
 [arg("port", long="port", short="p", help="Coordinator Service port (default 8529)")]
 [arg("secret", long="secret", short="c", help="Application credentials Secret name (default backend)")]
@@ -3306,11 +3376,11 @@ verify namespace="prod" operator_namespace="prod" members="9" pool="database" no
 [arg("databases", long="databases", short="d", help="Databases to query (default: annotation annofeature order stock content cgm_ddb chado)")]
 [group('arangodb')]
 [no-cd]
-collection-counts namespace="prod" service="arangodb" port="8529" secret="backend" user_key="user" pass_key="password" *databases:
+collection-counts namespace="" stack="" service="arangodb" port="8529" secret="backend" user_key="user" pass_key="password" *databases:
     #!/usr/bin/env bash
     set -euo pipefail
 
-    NS={{ quote(namespace) }}
+    NS=$(just arangodb _resolve-namespace --namespace {{ quote(namespace) }} --stack {{ quote(stack) }})
     SVC={{ quote(service) }}
     PORT={{ quote(port) }}
     SECRET={{ quote(secret) }}
@@ -3372,7 +3442,8 @@ collection-counts namespace="prod" service="arangodb" port="8529" secret="backen
 [arg("pattern", long="pattern", short="m", help="Host or URL substring to match (default storage.dictybase.dev)")]
 [arg("database", long="database", short="d", help="ArangoDB database name (default content)")]
 [arg("collection", long="collection", short="l", help="Collection name (default: scan all user collections in --database)")]
-[arg("namespace", long="namespace", short="n", help="Kubernetes namespace holding the Service and Secret (default prod)")]
+[arg("namespace", long="namespace", short="n", help="Namespace (defaults to properties.namespace; a mismatch fails)")]
+[arg("stack", long="stack", help="Pulumi stack name (defaults to PULUMI_STACK)")]
 [arg("service", long="service", short="s", help="Coordinator Service name (default arangodb)")]
 [arg("port", long="port", short="p", help="Coordinator Service port (default 8529)")]
 [arg("secret", long="secret", short="c", help="Application credentials Secret name (default backend)")]
@@ -3380,11 +3451,11 @@ collection-counts namespace="prod" service="arangodb" port="8529" secret="backen
 [arg("pass_key", long="pass-key", short="k", help="Secret data key for the password (default password)")]
 [group('arangodb')]
 [no-cd]
-inspect-content-urls pattern="storage.dictybase.dev" database="content" collection="" namespace="prod" service="arangodb" port="8529" secret="backend" user_key="user" pass_key="password":
+inspect-content-urls pattern="storage.dictybase.dev" database="content" collection="" namespace="" stack="" service="arangodb" port="8529" secret="backend" user_key="user" pass_key="password":
     #!/usr/bin/env bash
     set -euo pipefail
 
-    NS={{ quote(namespace) }}
+    NS=$(just arangodb _resolve-namespace --namespace {{ quote(namespace) }} --stack {{ quote(stack) }})
     SVC={{ quote(service) }}
     PORT={{ quote(port) }}
     SECRET={{ quote(secret) }}
@@ -3479,7 +3550,8 @@ inspect-content-urls pattern="storage.dictybase.dev" database="content" collecti
 [arg("dry_run", long="dry-run", pattern="yes|no", help="Preview only when 'yes' (default); mutate ArangoDB only when 'no'")]
 [arg("database", long="database", short="d", help="ArangoDB database name (default content)")]
 [arg("collection", long="collection", short="l", help="Collection holding Lexical JSON documents (default serialized_json)")]
-[arg("namespace", long="namespace", short="n", help="Kubernetes namespace holding the Service and Secret (default prod)")]
+[arg("namespace", long="namespace", short="n", help="Namespace (defaults to properties.namespace; a mismatch fails)")]
+[arg("stack", long="stack", help="Pulumi stack name (defaults to PULUMI_STACK)")]
 [arg("service", long="service", short="s", help="Coordinator Service name (default arangodb)")]
 [arg("port", long="port", short="p", help="Coordinator Service port (default 8529)")]
 [arg("secret", long="secret", short="c", help="Application credentials Secret name (default backend)")]
@@ -3487,11 +3559,11 @@ inspect-content-urls pattern="storage.dictybase.dev" database="content" collecti
 [arg("pass_key", long="pass-key", short="k", help="Secret data key for the password (default password)")]
 [group('arangodb')]
 [no-cd]
-rewrite-content-urls from_origin to_origin dry_run="yes" database="content" collection="serialized_json" namespace="prod" service="arangodb" port="8529" secret="backend" user_key="user" pass_key="password":
+rewrite-content-urls from_origin to_origin dry_run="yes" database="content" collection="serialized_json" namespace="" stack="" service="arangodb" port="8529" secret="backend" user_key="user" pass_key="password":
     #!/usr/bin/env bash
     set -euo pipefail
 
-    NS={{ quote(namespace) }}
+    NS=$(just arangodb _resolve-namespace --namespace {{ quote(namespace) }} --stack {{ quote(stack) }})
     SVC={{ quote(service) }}
     PORT={{ quote(port) }}
     SECRET={{ quote(secret) }}
