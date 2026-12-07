@@ -96,3 +96,27 @@ func TestChartSourceEmptyRepo(t *testing.T) {
 	assert.Equal(t, chartName, chart)
 	assert.Empty(t, repo)
 }
+
+func TestGetHelmValuesResourcesOmittedByDefault(t *testing.T) {
+	values := NewMinio(&MinioConfig{}).getHelmValues()
+	assert.NotContains(t, values, "resources")
+}
+
+func TestGetHelmValuesResources(t *testing.T) {
+	m := NewMinio(&MinioConfig{
+		Resources: ResourcesConfig{
+			Requests: ResourceQuantities{CPU: "250m", Memory: "512Mi"},
+			Limits:   ResourceQuantities{Memory: "1Gi"},
+		},
+	})
+	values := m.getHelmValues()
+
+	resources, ok := values["resources"].(pulumi.Map)
+	require.True(t, ok)
+	assert.Equal(t, pulumi.Map{
+		"cpu":    pulumi.String("250m"),
+		"memory": pulumi.String("512Mi"),
+	}, resources["requests"])
+	// No CPU limit set — only memory is emitted, so CPU is not throttled.
+	assert.Equal(t, pulumi.Map{"memory": pulumi.String("1Gi")}, resources["limits"])
+}

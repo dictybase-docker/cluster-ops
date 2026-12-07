@@ -57,6 +57,32 @@ type SecretConfig struct {
 	UserName string `json:"userName"`
 }
 
+// ResourceQuantities holds the Kubernetes quantity strings for one side of
+// a resource block (requests or limits). An empty field is not emitted.
+type ResourceQuantities struct {
+	CPU    string `json:"cpu"`
+	Memory string `json:"memory"`
+}
+
+// ResourcesConfig sets the MinIO container requests and limits. The zero
+// value emits nothing, so the chart keeps its own default size.
+type ResourcesConfig struct {
+	Requests ResourceQuantities `json:"requests"`
+	Limits   ResourceQuantities `json:"limits"`
+}
+
+// toMap renders the non-empty quantities as a Helm values map.
+func (q ResourceQuantities) toMap() pulumi.Map {
+	out := pulumi.Map{}
+	if q.CPU != "" {
+		out["cpu"] = pulumi.String(q.CPU)
+	}
+	if q.Memory != "" {
+		out["memory"] = pulumi.String(q.Memory)
+	}
+	return out
+}
+
 type StorageConfig struct {
 	Class string
 	Size  string
@@ -88,6 +114,7 @@ type MinioConfig struct {
 	Secret     SecretConfig
 	Storage    StorageConfig
 	Placement  Placement
+	Resources  ResourcesConfig
 	WebUI      bool `json:"webui"`
 	APIIngress APIIngressConfig
 }
@@ -159,6 +186,16 @@ func (mno *Minio) getHelmValues() pulumi.Map {
 	}
 	// Chart 17 removed disableWebUI — the Console is a separate
 	// deployment gated on console.enabled above.
+	// Explicit resources replace the chart default (resourcesPreset in
+	// chart 17), which is too small for parallel large-object copies.
+	requests := mno.Config.Resources.Requests.toMap()
+	limits := mno.Config.Resources.Limits.toMap()
+	if len(requests) > 0 || len(limits) > 0 {
+		values["resources"] = pulumi.Map{
+			"requests": requests,
+			"limits":   limits,
+		}
+	}
 	if mno.Config.Placement.Pool != "" {
 		values["nodeSelector"] = pulumi.Map{
 			"pool": pulumi.String(mno.Config.Placement.Pool),

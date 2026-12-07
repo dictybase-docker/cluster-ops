@@ -25,17 +25,23 @@ config:
     image:
       tag: 2024.8.3
     namespace: dev
+    resources:
+      limits:
+        memory: 1Gi
+      requests:
+        cpu: 250m
+        memory: 512Mi
     secret:
       name:
         secure: v1:/X7g92t06kxKzSSg:cSyQE3VrtxjI6FCFMJFZjVLbOeTT
       passKey:
         secure: v1:JEAjaFGjXE/wwp3Z:/WcpGvw/qCOFouodVlnTvNR1a6A=
       password:
-        secure: v1:jf+n2jlw6ALPqZlr:/jZU+25Ye/zgi3t7Bvm6BsnMpoDjSfTH5AViCuIyrPVT15iHoTZo1EotGzfyGyGG5yJ72Qc=
+        secure: v1:gqrAjBwZgDVBP0lW:v8GoZHYgDelDK3cPvfjkTbVK+fqQxEb1+93cEWyMh3gXRph3xKoZ5KVcO9W4kC3uwBwzaUE=
       userKey:
         secure: v1:uvk1bFOP9Nrd8sFT:1npb9AEyz6uCHcUWMvMdQY/GIbg=
       userName:
-        secure: v1:XAlVs9Ir/HLm/geS:tIC4bMK0fqLieSxH/LAphyeZEOPWed8=
+        secure: v1:ZkbTu1nE8Qg1B4Be:aV3ciCjIPFLzTZQR5bwmWc3lVhCzQt4=
     storage:
       class: dictycr-balanced
       size: 125Gi
