@@ -32,9 +32,15 @@ config:
       # userName / password: set by `just minio deploy`
 
       userName:
-        secure: v1:eI5OYJ75zma/NnQK:OU2IU/s9YDFBwQNAySX7SxFeWgCFtrJUujk=
+        secure: v1:lCRQqfWAA6WsqYn8:AK8+eb2AFBWHph4/V+VxiLNnixBDqHKnpvI=
       password:
-        secure: v1:7JrAm0BQEu6yS7KU:b8lbCVC31eA7JL8+xoEWPynaDpH4p8VjP2wDZc2+/4VeGrM=
+        secure: v1:4LMJjmcf/H6cd7lW:RKCunxSwP20utU2P55Z8jq846qj1Dj72lEqgziVBJtH25w4=
+    resources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+      limits:
+        memory: 1Gi
     storage:
       class: dictycr-balanced
       size: 150Gi
