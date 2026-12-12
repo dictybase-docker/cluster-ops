@@ -197,8 +197,9 @@ _wait-job namespace job retries="90" interval="10":
 # ── public recipes ────────────────────────────────────────────────────────────
 
 # Dump a remote ArangoDB database to a local compressed file.
-# Usage: just arangodb dump-remote-db --db-name <name> [--output-dir <dir>] [--namespace <ns>] [--service <svc>] [--image-tag <tag>]
+# Usage: just arangodb dump-remote-db --db-name <name> [--output-dir <dir>] [--namespace <ns>] [--stack <name>] [--service <svc>] [--image-tag <tag>]
 [arg("db_name", long="db-name", short="d", help="Database name")]
+[arg("stack", long="stack", help="Pulumi stack name (defaults to PULUMI_STACK)")]
 [arg("service", long="service", short="s", help="ArangoDB service name")]
 [arg("namespace", long="namespace", short="n", help="Kubernetes namespace")]
 [arg("image_tag", long="image-tag", short="t", help="ArangoDB image tag")]
@@ -239,8 +240,8 @@ dump-remote-db db_name output_dir="scratch" namespace="" stack="" service="arang
     mkdir -p "{{ output_dir }}"
 
     echo "Fetching credentials from secret 'backend'..."
-    DB_USER=$(KUBECONFIG="$KUBECONFIG_FILE" kubectl get secret backend -n {{ quote(namespace) }} -o jsonpath='{.data.user}' | base64 -d)
-    PASSWORD=$(KUBECONFIG="$KUBECONFIG_FILE" kubectl get secret backend -n {{ quote(namespace) }} -o jsonpath='{.data.password}' | base64 -d)
+    DB_USER=$(KUBECONFIG="$KUBECONFIG_FILE" kubectl get secret backend -n "$NS" -o jsonpath='{.data.user}' | base64 -d)
+    PASSWORD=$(KUBECONFIG="$KUBECONFIG_FILE" kubectl get secret backend -n "$NS" -o jsonpath='{.data.password}' | base64 -d)
 
     echo "Starting dump of database '{{ db_name }}'..."
     mkdir -p "$DUMP_DIR"
@@ -251,7 +252,7 @@ dump-remote-db db_name output_dir="scratch" namespace="" stack="" service="arang
     export ARANGODB_PASSWORD="$PASSWORD" DB_USER DB_NAME={{ quote(db_name) }}
     export ARANGO_IMAGE={{ quote(image_tag) }} DUMP_DIR="${PWD}/${DUMP_DIR}"
     go run ./cmd/cluster-ops forward run \
-        --kubeconfig "$KUBECONFIG_FILE" --ns {{ quote(namespace) }} --svc {{ quote(service) }} --remote-port $REMOTE_PORT -- \
+        --kubeconfig "$KUBECONFIG_FILE" --ns "$NS" --svc {{ quote(service) }} --remote-port $REMOTE_PORT -- \
         bash -c 'docker run --rm --net=host \
             -v "${DUMP_DIR}:/dump" \
             -e ARANGODB_PASSWORD \
