@@ -368,27 +368,35 @@ restore-latest-snapshot bucket="restic-arangodb-backup-dcr-experiments" namespac
 
     echo "Restore complete. Data available in {{ output_dir }}"
 
-# Restore arangodump databases into the local k3d ArangoDB instance.
-# Discovers the ArangoDB service name dynamically (pattern: arangodb-single-<id>),
-# port-forwards to it, then runs arangorestore via Docker.
-# Root password is read from the 'arangodb-root' k8s secret; after restore the operator JWT resets it back.
-# Usage: just arangodb restore-local-arangodb [--input-dir <dir>] [--namespace <ns>] [--image-tag <tag>] [--cluster-name <name>]
-[arg("input_dir", long="input-dir", short="i", help="Directory with arangodump data")]
-[arg("namespace", long="namespace", short="n", help="Kubernetes namespace")]
+# Restore an arangodump into the local k3d ArangoDB instance.
+# The input is a dump folder or a .tar.gz archive from dump-remote-db.
+# A folder with dump.json at the top is one database: the recipe restores it
+# into --database, or into the name that dump.json records.
+# A folder with one sub-folder per database restores all databases, or only
+# --database when it is given.
+# The operator JWT ('arangodb-jwt') gives superuser access. After the restore,
+# the root password is set to the value in the 'arangodb-pass' secret.
+# Usage: just arangodb restore-local-arangodb [--input-dir <dir|archive.tar.gz>] [--database <db>] [--namespace <ns>] [--stack <name>] [--image-tag <tag>] [--cluster-name <name>]
+[arg("input_dir", long="input-dir", short="i", help="arangodump folder or .tar.gz archive")]
+[arg("database", long="database", short="d", help="Target database (defaults to the name in dump.json)")]
+[arg("namespace", long="namespace", short="n", help="Kubernetes namespace (defaults to properties.namespace)")]
+[arg("stack", long="stack", help="Pulumi stack name (defaults to PULUMI_STACK)")]
 [arg("image_tag", long="image-tag", short="t", help="ArangoDB image tag")]
 [arg("cluster_name", long="cluster-name", short="c", help="k3d cluster name")]
 [group('arangodb')]
 [no-cd]
-restore-local-arangodb input_dir="scratch/arangodump" namespace="" stack="" image_tag="3.11.6" cluster_name=`echo ${K3D_CLUSTER_NAME:-k3d-dev-cluster}`:
+restore-local-arangodb input_dir="scratch/arangodump" database="" namespace="" stack="" image_tag="3.11.6" cluster_name=`echo ${K3D_CLUSTER_NAME:-k3d-dev-cluster}`:
     #!/usr/bin/env bash
     set -euo pipefail
 
-    NS=$(just arangodb _resolve-namespace --namespace "$NS" --stack {{ quote(stack) }})
+    INPUT={{ quote(input_dir) }}
+    DATABASE={{ quote(database) }}
     REMOTE_PORT=8529
     KUBECONFIG_FILE=$(mktemp -t k3d-kubeconfig-XXXXXX)
     JWT_FILE=$(mktemp -t arangodb-jwt-XXXXXX)
-    DUMP_DIR="${PWD}/{{ input_dir }}"
+    EXTRACT_DIR=""
     LOST_FOUND_TMP=""
+    DUMP_DIR=""
 
     # Single cleanup covers all resources — no trap override needed
     cleanup() {
@@ -396,19 +404,71 @@ restore-local-arangodb input_dir="scratch/arangodump" namespace="" stack="" imag
             mv "$LOST_FOUND_TMP/lost+found" "$DUMP_DIR/lost+found" 2>/dev/null || true
             rm -rf "$LOST_FOUND_TMP"
         fi
+        if [[ -n "$EXTRACT_DIR" ]]; then
+            rm -rf "$EXTRACT_DIR"
+        fi
         rm -f "$KUBECONFIG_FILE" "$JWT_FILE"
     }
     trap cleanup EXIT
+
+    # Preflight: validate the input before any change to the cluster.
+    NS=$(just arangodb _resolve-namespace --namespace {{ quote(namespace) }} --stack {{ quote(stack) }})
+
+    if [[ -f "$INPUT" && "$INPUT" == *.tar.gz ]]; then
+        EXTRACT_DIR=$(mktemp -d -t arangodump-XXXXXX)
+        echo "Extracting $INPUT..."
+        tar -xzf "$INPUT" -C "$EXTRACT_DIR"
+        # dump-remote-db archives hold one top-level folder; use it directly.
+        ENTRIES=("$EXTRACT_DIR"/*)
+        if [[ ${#ENTRIES[@]} -eq 1 && -d "${ENTRIES[0]}" ]]; then
+            DUMP_DIR="${ENTRIES[0]}"
+        else
+            DUMP_DIR="$EXTRACT_DIR"
+        fi
+    elif [[ -d "$INPUT" ]]; then
+        DUMP_DIR=$(cd "$INPUT" && pwd)
+    else
+        echo "Error: --input-dir '$INPUT' is not a folder or a .tar.gz archive." >&2
+        exit 1
+    fi
+
+    # Pick the restore mode from the dump layout.
+    if [[ -f "$DUMP_DIR/dump.json" ]]; then
+        if [[ -z "$DATABASE" ]]; then
+            DATABASE=$(jq -r '.database // ""' "$DUMP_DIR/dump.json")
+        fi
+        if [[ -z "$DATABASE" ]]; then
+            echo "Error: dump.json does not name a database — pass --database." >&2
+            exit 1
+        fi
+    elif [[ -n "$DATABASE" ]]; then
+        if [[ ! -f "$DUMP_DIR/$DATABASE/dump.json" ]]; then
+            echo "Error: $DUMP_DIR/$DATABASE/dump.json does not exist." >&2
+            exit 1
+        fi
+        DUMP_DIR="$DUMP_DIR/$DATABASE"
+    elif ! compgen -G "$DUMP_DIR/*/dump.json" > /dev/null; then
+        echo "Error: no dump.json in $DUMP_DIR or its sub-folders — not an arangodump." >&2
+        exit 1
+    fi
+
+    if [[ -n "$DATABASE" ]]; then
+        RESTORE_SCOPE="--server.database $DATABASE"
+        echo "Mode: one database, restored into '$DATABASE'."
+    else
+        RESTORE_SCOPE="--all-databases true"
+        echo "Mode: all databases in $DUMP_DIR."
+    fi
 
     echo "Exporting k3d kubeconfig..."
     just k3d export-kubeconfig --name {{ quote(cluster_name) }} --output "$KUBECONFIG_FILE"
     export KUBECONFIG="$KUBECONFIG_FILE"
 
     echo "Reading desired root password from 'arangodb-pass' secret..."
-    NEW_ROOT_PASS=$(kubectl get secret arangodb-pass -n "$NS" \
+    ARANGO_NEW_PASS=$(kubectl get secret arangodb-pass -n "$NS" \
         -o jsonpath='{.data.password}' | base64 -d)
-    if [[ -z "$NEW_ROOT_PASS" ]]; then
-        echo "Error: 'arangodb-pass' secret has an empty password field."
+    if [[ -z "$ARANGO_NEW_PASS" ]]; then
+        echo "Error: 'arangodb-pass' secret has an empty password field." >&2
         exit 1
     fi
 
@@ -416,8 +476,10 @@ restore-local-arangodb input_dir="scratch/arangodump" namespace="" stack="" imag
     ARANGO_SVC=$(just arangodb _discover-arango-svc "$NS")
     echo "Found service: $ARANGO_SVC"
 
-    # Docker networking set by just os() at parse time — no runtime uname needed
+    # The port-forward listens on the host loopback. On macOS, Docker runs in a
+    # VM, so containers reach the host through host.docker.internal.
     DOCKER_NET_FLAGS="{{ if os() == "macos" { "--add-host=host.docker.internal:host-gateway" } else { "--net=host" } }}"
+    ARANGO_HOST="{{ if os() == "macos" { "host.docker.internal" } else { "127.0.0.1" } }}"
 
     # Temporarily move lost+found — it's a filesystem artifact ArangoDB rejects
     if [[ -d "$DUMP_DIR/lost+found" ]]; then
@@ -431,8 +493,10 @@ restore-local-arangodb input_dir="scratch/arangodump" namespace="" stack="" imag
 
     # The Go forward picks a free local port and exports FORWARD_PORT to the
     # child shell; restore and password reset share one forward-held child.
-    export NEW_ROOT_PASS ARANGO_IMAGE={{ quote(image_tag) }} DUMP_DIR JWT_FILE DOCKER_NET_FLAGS
-    echo "Restoring databases from '{{ input_dir }}'..."
+    # The password reaches arangosh through the environment, never argv.
+    export ARANGO_NEW_PASS ARANGO_IMAGE={{ quote(image_tag) }} DUMP_DIR JWT_FILE
+    export DOCKER_NET_FLAGS ARANGO_HOST RESTORE_SCOPE
+    echo "Restoring from '$INPUT'..."
     go run ./cmd/cluster-ops forward run \
         --ns "$NS" --svc "$ARANGO_SVC" --remote-port $REMOTE_PORT -- \
         bash -c 'docker run --rm "$DOCKER_NET_FLAGS" \
@@ -440,10 +504,10 @@ restore-local-arangodb input_dir="scratch/arangodump" namespace="" stack="" imag
             -v "${JWT_FILE}:/jwt.secret:ro" \
             "arangodb:${ARANGO_IMAGE}" \
             arangorestore \
-            --server.endpoint "tcp://127.0.0.1:${FORWARD_PORT}" \
+            --server.endpoint "tcp://${ARANGO_HOST}:${FORWARD_PORT}" \
             --server.jwt-secret-keyfile /jwt.secret \
             --input-directory /dump \
-            --all-databases true \
+            $RESTORE_SCOPE \
             --include-system-collections \
             --create-database true && \
         docker run --rm "$DOCKER_NET_FLAGS" \
@@ -451,11 +515,11 @@ restore-local-arangodb input_dir="scratch/arangodump" namespace="" stack="" imag
             -e ARANGO_NEW_PASS \
             "arangodb:${ARANGO_IMAGE}" \
             arangosh \
-            --server.endpoint "tcp://127.0.0.1:${FORWARD_PORT}" \
+            --server.endpoint "tcp://${ARANGO_HOST}:${FORWARD_PORT}" \
             --server.jwt-secret-keyfile /jwt.secret \
             --javascript.execute-string \
                 "require(\"@arangodb/users\").update(\"root\", process.env.ARANGO_NEW_PASS); print(\"Root password reset successfully.\")"'
-    unset NEW_ROOT_PASS ARANGO_IMAGE DUMP_DIR JWT_FILE DOCKER_NET_FLAGS
+    unset ARANGO_NEW_PASS ARANGO_IMAGE JWT_FILE DOCKER_NET_FLAGS ARANGO_HOST RESTORE_SCOPE
 
     echo "Restore complete."
     echo "Root password has been reset to the local value."
