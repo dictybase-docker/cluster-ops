@@ -246,7 +246,7 @@ require (
 	github.com/gruntwork-io/terratest v1.0.1
 	github.com/pulumi/pulumi-command/sdk v1.3.0
 	google.golang.org/genproto v0.0.0-20261012220534-4341edf3f941
-	google.golang.org/grpc v1.85.0
+	google.golang.org/grpc v1.85.1
 	gopkg.in/yaml.v3 v3.0.1
 	k8s.io/api v0.37.2
 	k8s.io/apiextensions-apiserver v0.37.2
