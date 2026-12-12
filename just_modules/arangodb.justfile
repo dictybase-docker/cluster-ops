@@ -251,23 +251,31 @@ dump-remote-db db_name output_dir="scratch" namespace="" stack="" service="arang
     # @VAR@ indirection, so no secret ever reaches argv.
     export ARANGODB_PASSWORD="$PASSWORD" DB_USER DB_NAME={{ quote(db_name) }}
     export ARANGO_IMAGE={{ quote(image_tag) }} DUMP_DIR="${PWD}/${DUMP_DIR}"
+    # On macOS, Docker runs in a VM, so containers reach the host forward
+    # through host.docker.internal.
+    export DOCKER_NET_FLAGS="{{ if os() == "macos" { "--add-host=host.docker.internal:host-gateway" } else { "--net=host" } }}"
+    export ARANGO_HOST="{{ if os() == "macos" { "host.docker.internal" } else { "127.0.0.1" } }}"
     go run ./cmd/cluster-ops forward run \
         --kubeconfig "$KUBECONFIG_FILE" --ns "$NS" --svc {{ quote(service) }} --remote-port $REMOTE_PORT -- \
-        bash -c 'docker run --rm --net=host \
+        bash -c 'docker run --rm "$DOCKER_NET_FLAGS" \
             -v "${DUMP_DIR}:/dump" \
             -e ARANGODB_PASSWORD \
             "arangodb:${ARANGO_IMAGE}" \
             arangodump \
-            --server.endpoint "tcp://127.0.0.1:${FORWARD_PORT}" \
+            --server.endpoint "tcp://${ARANGO_HOST}:${FORWARD_PORT}" \
             --server.username "$DB_USER" \
             --server.password "@ARANGODB_PASSWORD@" \
             --output-directory /dump \
             --server.database "$DB_NAME" \
             --include-system-collections'
-    unset ARANGODB_PASSWORD DB_USER DB_NAME ARANGO_IMAGE DUMP_DIR
+    unset ARANGODB_PASSWORD DB_USER DB_NAME ARANGO_IMAGE DOCKER_NET_FLAGS ARANGO_HOST
 
     echo "Compressing dump..."
     tar -czf "$ARCHIVE_FILE" -C "$(dirname "$DUMP_DIR")" "$(basename "$DUMP_DIR")"
+    # set -e stops the recipe on a tar failure, so the folder is only removed
+    # after the archive exists.
+    echo "Removing dump folder $DUMP_DIR..."
+    rm -rf -- "$DUMP_DIR"
     echo "Dump saved to $ARCHIVE_FILE"
 
     echo "Cleaning up temporary files..."
