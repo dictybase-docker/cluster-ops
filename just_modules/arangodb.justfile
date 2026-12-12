@@ -524,6 +524,159 @@ restore-local-arangodb input_dir="scratch/arangodump" database="" namespace="" s
     echo "Restore complete."
     echo "Root password has been reset to the local value."
 
+# Restore an arangodump .tar.gz archive into a plain local Docker ArangoDB.
+# The recipe does not start or stop the ArangoDB container. It only loads data.
+# Empty --database restores every database in the archive. An archive from
+# dump-remote-db holds one database; its name comes from dump.json.
+# The password comes from --password, then $ARANGO_PASSWORD, then a hidden
+# prompt. It reaches the containers through the environment, never argv.
+# Usage: just arangodb restore-docker-arangodb [--input <archive.tar.gz>] [--database <db>] [--host <h>] [--port <p>] [--user <u>] [--password <pw>] [--image-tag <tag>] [--overwrite yes|no]
+[arg("input", long="input", short="i", help="arangodump .tar.gz archive (defaults to the newest scratch/*.tar.gz)")]
+[arg("database", long="database", short="d", help="Database to restore (empty restores all databases)")]
+[arg("host", long="host", help="ArangoDB host")]
+[arg("port", long="port", short="p", help="ArangoDB port")]
+[arg("user", long="user", short="u", help="ArangoDB user")]
+[arg("password", long="password", help="ArangoDB password (defaults to ARANGO_PASSWORD, then a prompt)")]
+[arg("image_tag", long="image-tag", short="t", help="arangodb image tag for arangorestore")]
+[arg("overwrite", long="overwrite", short="o", help="yes replaces existing data; no stops if a target database exists")]
+[group('arangodb')]
+[no-cd]
+restore-docker-arangodb input="" database="" host="localhost" port="8529" user="root" password="" image_tag="3.12.11" overwrite="yes":
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    INPUT={{ quote(input) }}
+    DATABASE={{ quote(database) }}
+    HOST={{ quote(host) }}
+    PORT={{ quote(port) }}
+    OVERWRITE={{ quote(overwrite) }}
+    EXTRACT_DIR=""
+
+    cleanup() {
+        if [[ -n "$EXTRACT_DIR" ]]; then
+            rm -rf "$EXTRACT_DIR"
+        fi
+    }
+    trap cleanup EXIT
+
+    # Preflight: validate every input before the restore.
+    if [[ "$OVERWRITE" != "yes" && "$OVERWRITE" != "no" ]]; then
+        echo "Error: --overwrite must be yes or no, got '$OVERWRITE'." >&2
+        exit 1
+    fi
+    if [[ -z "$INPUT" ]]; then
+        INPUT=$(ls -t scratch/*.tar.gz 2>/dev/null | head -n 1 || true)
+        if [[ -z "$INPUT" ]]; then
+            echo "Error: no scratch/*.tar.gz found — pass --input." >&2
+            exit 1
+        fi
+    fi
+    if [[ ! -f "$INPUT" || "$INPUT" != *.tar.gz ]]; then
+        echo "Error: --input '$INPUT' is not a .tar.gz file." >&2
+        exit 1
+    fi
+    echo "Archive: $INPUT"
+
+    EXTRACT_DIR=$(mktemp -d -t arangodump-XXXXXX)
+    echo "Extracting archive..."
+    tar -xzf "$INPUT" -C "$EXTRACT_DIR"
+    # dump-remote-db archives hold one top-level folder; use it directly.
+    ENTRIES=("$EXTRACT_DIR"/*)
+    if [[ ${#ENTRIES[@]} -eq 1 && -d "${ENTRIES[0]}" ]]; then
+        DUMP_DIR="${ENTRIES[0]}"
+    else
+        DUMP_DIR="$EXTRACT_DIR"
+    fi
+
+    # Find the target databases from the dump layout.
+    if [[ -f "$DUMP_DIR/dump.json" ]]; then
+        if [[ -z "$DATABASE" ]]; then
+            DATABASE=$(jq -r '.database // ""' "$DUMP_DIR/dump.json")
+        fi
+        if [[ -z "$DATABASE" ]]; then
+            echo "Error: dump.json does not name a database — pass --database." >&2
+            exit 1
+        fi
+        TARGETS=("$DATABASE")
+        RESTORE_SCOPE="--server.database $DATABASE"
+    elif [[ -n "$DATABASE" ]]; then
+        if [[ ! -f "$DUMP_DIR/$DATABASE/dump.json" ]]; then
+            echo "Error: database '$DATABASE' is not in the archive." >&2
+            exit 1
+        fi
+        DUMP_DIR="$DUMP_DIR/$DATABASE"
+        TARGETS=("$DATABASE")
+        RESTORE_SCOPE="--server.database $DATABASE"
+    else
+        TARGETS=()
+        for f in "$DUMP_DIR"/*/dump.json; do
+            [[ -f "$f" ]] && TARGETS+=("$(basename "$(dirname "$f")")")
+        done
+        if [[ ${#TARGETS[@]} -eq 0 ]]; then
+            echo "Error: no dump.json in the archive — not an arangodump." >&2
+            exit 1
+        fi
+        RESTORE_SCOPE="--all-databases true"
+    fi
+    echo "Databases: ${TARGETS[*]}"
+
+    # --password first, then the ARANGO_PASSWORD environment variable.
+    PASSWORD_FLAG={{ quote(password) }}
+    ARANGO_PASSWORD="${PASSWORD_FLAG:-${ARANGO_PASSWORD:-}}"
+    if [[ -z "$ARANGO_PASSWORD" ]]; then
+        read -rsp "ArangoDB password for {{ user }}: " ARANGO_PASSWORD
+        echo
+    fi
+
+    # On macOS, Docker runs in a VM: a localhost server on the Mac is
+    # host.docker.internal from inside a container.
+    DOCKER_NET_FLAGS="{{ if os() == "macos" { "--add-host=host.docker.internal:host-gateway" } else { "--net=host" } }}"
+    if [[ "{{ os() }}" == "macos" && ( "$HOST" == "localhost" || "$HOST" == "127.0.0.1" ) ]]; then
+        HOST="host.docker.internal"
+    fi
+    ENDPOINT="tcp://${HOST}:${PORT}"
+    IMAGE="arangodb:"{{ quote(image_tag) }}
+    export ARANGO_PASSWORD
+
+    echo "Checking connection to $ENDPOINT..."
+    EXISTING=$(docker run --rm "$DOCKER_NET_FLAGS" -e ARANGO_PASSWORD "$IMAGE" \
+        arangosh --server.endpoint "$ENDPOINT" \
+        --server.username {{ quote(user) }} \
+        --server.password "@ARANGO_PASSWORD@" \
+        --quiet true \
+        --javascript.execute-string 'print(db._databases().join("\n"))') || {
+        echo "Error: cannot connect to ArangoDB at $ENDPOINT as {{ user }}." >&2
+        exit 1
+    }
+
+    if [[ "$OVERWRITE" == "no" ]]; then
+        for t in "${TARGETS[@]}"; do
+            if grep -qxF "$t" <<< "$EXISTING"; then
+                echo "Error: database '$t' exists and --overwrite is no." >&2
+                exit 1
+            fi
+        done
+    fi
+
+    echo "Restoring into $ENDPOINT (overwrite: $OVERWRITE)..."
+    # shellcheck disable=SC2086 # RESTORE_SCOPE holds two words on purpose.
+    docker run --rm "$DOCKER_NET_FLAGS" \
+        -v "${DUMP_DIR}:/dump" \
+        -e ARANGO_PASSWORD \
+        "$IMAGE" \
+        arangorestore \
+        --server.endpoint "$ENDPOINT" \
+        --server.username {{ quote(user) }} \
+        --server.password "@ARANGO_PASSWORD@" \
+        --input-directory /dump \
+        $RESTORE_SCOPE \
+        --include-system-collections \
+        --create-database true \
+        --overwrite "$( [[ "$OVERWRITE" == "yes" ]] && echo true || echo false )"
+    unset ARANGO_PASSWORD
+
+    echo "Restore complete: ${TARGETS[*]}"
+
 # Deploy ArangoDB operator and single instance to local k3d cluster.
 # Usage: just arangodb deploy-local-arangodb [--stack <name>] [--storage-size <size>] [--cluster-name <name>] [--pass-entry <entry>] [--root-pass-entry <entry>]
 [arg("stack", long="stack", short="s", help="Pulumi stack name")]
