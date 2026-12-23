@@ -2756,3 +2756,490 @@ register-cluster env="" cluster="" namespace="" ci_env="" kops_state="":
     echo "Registered ${name}."
     echo "Next: just gcp-pulumi update --folder namespace-bootstrap --stack ${stack}"
     echo "      then per service: scaffold-backend-stack -> bootstrap-service -> sync-deploy-vars -> render-tag-deploy"
+
+# Pause a cluster by scaling all its GCE Managed Instance Groups to 0.
+# Keeps etcd and PersistentVolume disks intact; instancegroups.yaml in Git
+# retains the original sizes for resume-cluster.
+# Usage: just gcp-cluster pause-cluster [--cluster <name>] [--project <id>] [--confirm yes]
+[arg("cluster", long="cluster", short="c", help="Cluster name (defaults to CLUSTER_NAME env var)")]
+[arg("project", long="project", short="p", help="GCP project ID (defaults to PROJECT_ID env var)")]
+[arg("confirm", long="confirm", pattern="yes|no", help="Set to 'yes' to scale down after dry-run")]
+[group('cluster-management')]
+[no-cd]
+pause-cluster cluster="" project="" confirm="no":
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    arg_c={{ quote(cluster) }}
+    arg_p={{ quote(project) }}
+    env_c="${CLUSTER_NAME:-}"
+    env_p="${PROJECT_ID:-}"
+
+    if [ -n "${arg_c}" ] && [ -n "${env_c}" ] && [ "${arg_c}" != "${env_c}" ] && [ -z "${arg_p}" ]; then
+        echo "ERROR: --cluster '${arg_c}' conflicts with active cluster-env CLUSTER_NAME='${env_c}'. Pass --project explicitly or switch cluster-env." >&2
+        exit 1
+    fi
+
+    c="${arg_c:-${env_c}}"
+    if [ -n "${arg_p}" ]; then
+        p="${arg_p}"
+    elif [ -z "${arg_c}" ] || [ "${arg_c}" = "${env_c}" ]; then
+        p="${env_p}"
+    else
+        p=""
+    fi
+
+    if [ -z "${c}" ]; then
+        echo "ERROR: cluster name required. Enter 'just cluster-env' or pass --cluster <name>." >&2
+        exit 1
+    fi
+
+    root="{{ justfile_directory() }}"
+    registry_file="${root}/config/clusters/${c}.yaml"
+    registry_project=""
+    kops_state=""
+    if [ -z "${arg_c}" ] || [ "${arg_c}" = "${env_c}" ]; then
+        kops_state="${KOPS_STATE_STORE:-}"
+    fi
+    if [ -f "${registry_file}" ]; then
+        registry_project=$(yq -r '.gcp_project // ""' "${registry_file}")
+        reg_state=$(yq -r '.kops_state // ""' "${registry_file}")
+        [ -n "${reg_state}" ] && kops_state="${reg_state}"
+    fi
+    [ -z "${kops_state}" ] && kops_state="gs://kops-state-${c}"
+
+    bundle_dir=""
+    if [ -f "${root}/config/kops/${c}/cluster.yaml" ] && [ -f "${root}/config/kops/${c}/instancegroups.yaml" ]; then
+        bundle_dir="${root}/config/kops/${c}"
+    else
+        match_count=0
+        for cand_yaml in "${root}"/config/kops/*/cluster.yaml; do
+            [ -f "${cand_yaml}" ] || continue
+            cand_dir=$(dirname "${cand_yaml}")
+            [ "$(basename "${cand_dir}")" = "_starter" ] && continue
+            [ -f "${cand_dir}/instancegroups.yaml" ] || continue
+            cand_base=$(yq -r '.spec.configBase // ""' "${cand_yaml}")
+            if [[ "${cand_base}" == "${kops_state}/"* ]] || [ "${cand_base}" = "${kops_state}" ]; then
+                bundle_dir="${cand_dir}"
+                match_count=$((match_count + 1))
+            fi
+        done
+        if [ "${match_count}" -gt 1 ]; then
+            echo "ERROR: multiple kOps bundles match state store '${kops_state}' for cluster '${c}'." >&2
+            exit 1
+        fi
+    fi
+
+    if [ -z "${bundle_dir}" ] || [ ! -f "${bundle_dir}/cluster.yaml" ] || [ ! -f "${bundle_dir}/instancegroups.yaml" ]; then
+        echo "ERROR: kOps manifest bundle not found for cluster '${c}' under ${root}/config/kops/." >&2
+        exit 1
+    fi
+
+    cluster_yaml="${bundle_dir}/cluster.yaml"
+    igs_yaml="${bundle_dir}/instancegroups.yaml"
+    manifest_project=$(yq -r '.spec.project // ""' "${cluster_yaml}")
+    kops_cluster=$(yq -r '.metadata.name // ""' "${cluster_yaml}")
+
+    if [ -z "${kops_cluster}" ] || [ -z "${manifest_project}" ]; then
+        echo "ERROR: missing metadata.name or spec.project in ${cluster_yaml}." >&2
+        exit 1
+    fi
+    if [ -z "${p}" ]; then
+        echo "ERROR: GCP project ID required. Enter 'just cluster-env' or pass --project <id>." >&2
+        exit 1
+    fi
+    if [ "${p}" != "${manifest_project}" ]; then
+        echo "ERROR: project '${p}' does not match spec.project '${manifest_project}' in ${cluster_yaml}." >&2
+        exit 1
+    fi
+    if [ -n "${registry_project}" ] && [ "${p}" != "${registry_project}" ]; then
+        echo "ERROR: project '${p}' does not match gcp_project '${registry_project}' in ${registry_file}." >&2
+        exit 1
+    fi
+
+    ig_tsv=$(yq -r '
+        select(.kind == "InstanceGroup")
+        | "\(.spec.role)\t\(.metadata.name)\t\(.spec.zones | join(","))"
+    ' "${igs_yaml}")
+    if [ -z "${ig_tsv}" ]; then
+        echo "ERROR: no InstanceGroup entries found in ${igs_yaml}." >&2
+        exit 1
+    fi
+
+    migs_json=$(gcloud compute instance-groups managed list --project="${p}" --format=json)
+    templates_json=$(gcloud compute instance-templates list --project="${p}" --format=json)
+
+    resolve_mig() {
+        local target_ig="$1" target_zone="$2"
+        jq -rn \
+            --argjson migs "${migs_json}" \
+            --argjson templates "${templates_json}" \
+            --arg cluster "${kops_cluster}" \
+            --arg ig "${target_ig}" \
+            --arg zone "${target_zone}" '
+            (($templates | map({(.selfLink // .name): ., (.name): .}) | add) // {}) as $tpl_map
+            | ($zone | split("-") | last) as $zlet
+            | ($cluster | ascii_downcase | gsub("[^a-z0-9-]"; "-")) as $safe_cluster
+            | ($ig | ascii_downcase | gsub("[^a-z0-9-]"; "-")) as $safe_ig
+            | (($zlet + "-" + $safe_ig + "-" + ($safe_cluster[0:10]))[0:55]) as $expected_prefix
+            | [ $migs[]
+                | select(((.zone // "") | split("/") | last) == $zone)
+                | . as $m
+                | ($tpl_map[$m.instanceTemplate] // $tpl_map[($m.instanceTemplate // "" | split("/") | last)] // null) as $t
+                | (($t.properties.metadata.items // []) | map({(.key): .value}) | add // {}) as $meta
+                | ($t.properties.labels // {}) as $labels
+                | ($meta["cluster-name"] // $labels["k8s-io-cluster-name"] // "") as $tpl_cluster
+                | (
+                    $labels["kops-k8s-io-instancegroup"]
+                    // $labels["kops.k8s.io/instancegroup"]
+                    // $meta["instance-group-name"]
+                    // (try ($meta["kube-env"] // "" | capture("(^|\\n)INSTANCE_GROUP_NAME:[[:space:]]*[\u0027\"]?(?<v>[^\n\u0027\"]+)").v) catch "")
+                    // (try ($meta["startup-script"] // "" | capture("InstanceGroupName:[[:space:]]*[\u0027\"]?(?<v>[^\n\u0027\"]+)").v) catch "")
+                    // ""
+                  ) as $tpl_ig
+                | select(
+                    (if $tpl_cluster != "" then ($tpl_cluster == $cluster) else ($m.name | startswith($expected_prefix)) end)
+                    and
+                    (if $tpl_ig != "" then ($tpl_ig == $ig) else ($m.name | startswith($expected_prefix)) end)
+                )
+                | "\(.name)\t\(.targetSize // 0)"
+            ]
+            | if length == 1 then .[0] else error("expected 1 MIG match for \($ig) in \($zone), got \(length)") end
+        '
+    }
+
+    master_plan=()
+    node_plan=()
+    while IFS=$'\t' read -r role ig_name zones_csv; do
+        [ -n "${ig_name}" ] || continue
+        IFS=',' read -r -a zones <<< "${zones_csv}"
+        for zone in "${zones[@]}"; do
+            [ -n "${zone}" ] || continue
+            resolved=$(resolve_mig "${ig_name}" "${zone}")
+            mig="${resolved%%$'\t'*}"
+            cur_size="${resolved#*$'\t'}"
+            entry="${role}"$'\t'"${ig_name}"$'\t'"${zone}"$'\t'"${mig}"$'\t'"${cur_size}"
+            if [ "${role}" = "Master" ]; then
+                master_plan+=("${entry}")
+            else
+                node_plan+=("${entry}")
+            fi
+        done
+    done <<< "${ig_tsv}"
+
+    confirm_flag={{ quote(confirm) }}
+
+    resized_masters=()
+    for entry in "${master_plan[@]+"${master_plan[@]}"}"; do
+        IFS=$'\t' read -r _role _ig zone mig cur_size <<< "${entry}"
+        if [ "${cur_size}" -eq 0 ]; then
+            echo "Master MIG '${mig}' (${zone}) is already at size 0; skipping."
+            continue
+        fi
+        if [ "${confirm_flag}" != "yes" ]; then
+            echo "[dry-run] Would resize Master MIG '${mig}' (${zone}, current=${cur_size}) to 0"
+        else
+            echo "Resizing Master MIG '${mig}' (${zone}, current=${cur_size}) to 0..."
+            gcloud compute instance-groups managed resize "${mig}" \
+                --size=0 --zone="${zone}" --project="${p}" --quiet
+            resized_masters+=("${mig}"$'\t'"${zone}")
+        fi
+    done
+
+    if [ "${confirm_flag}" = "yes" ] && [ "${#resized_masters[@]}" -gt 0 ]; then
+        for entry in "${resized_masters[@]}"; do
+            IFS=$'\t' read -r mig zone <<< "${entry}"
+            echo "Waiting for Master MIG '${mig}' (${zone}) to stabilize at 0 before pausing nodes..."
+            gcloud compute instance-groups managed wait-until --stable "${mig}" \
+                --zone="${zone}" --project="${p}" --quiet
+        done
+    fi
+
+    resized_nodes=()
+    for entry in "${node_plan[@]+"${node_plan[@]}"}"; do
+        IFS=$'\t' read -r _role _ig zone mig cur_size <<< "${entry}"
+        if [ "${cur_size}" -eq 0 ]; then
+            echo "Node MIG '${mig}' (${zone}) is already at size 0; skipping."
+            continue
+        fi
+        if [ "${confirm_flag}" != "yes" ]; then
+            echo "[dry-run] Would resize Node MIG '${mig}' (${zone}, current=${cur_size}) to 0"
+        else
+            echo "Resizing Node MIG '${mig}' (${zone}, current=${cur_size}) to 0..."
+            gcloud compute instance-groups managed resize "${mig}" \
+                --size=0 --zone="${zone}" --project="${p}" --quiet
+            resized_nodes+=("${mig}"$'\t'"${zone}")
+        fi
+    done
+
+    if [ "${confirm_flag}" = "yes" ] && [ "${#resized_nodes[@]}" -gt 0 ]; then
+        for entry in "${resized_nodes[@]}"; do
+            IFS=$'\t' read -r mig zone <<< "${entry}"
+            echo "Waiting for Node MIG '${mig}' (${zone}) to stabilize at 0..."
+            gcloud compute instance-groups managed wait-until --stable "${mig}" \
+                --zone="${zone}" --project="${p}" --quiet
+        done
+    fi
+
+    if [ "${confirm_flag}" != "yes" ]; then
+        echo "Re-run with --confirm yes to pause the cluster."
+    else
+        echo "Cluster '${c}' (${kops_cluster}) is paused."
+    fi
+
+# Resume a paused cluster by restoring each GCE Managed Instance Group to its
+# minSize in config/kops/<cluster>/instancegroups.yaml without shrinking live pools.
+# Usage: just gcp-cluster resume-cluster [--cluster <name>] [--project <id>]
+[arg("cluster", long="cluster", short="c", help="Cluster name (defaults to CLUSTER_NAME env var)")]
+[arg("project", long="project", short="p", help="GCP project ID (defaults to PROJECT_ID env var)")]
+[group('cluster-management')]
+[no-cd]
+resume-cluster cluster="" project="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    arg_c={{ quote(cluster) }}
+    arg_p={{ quote(project) }}
+    env_c="${CLUSTER_NAME:-}"
+    env_p="${PROJECT_ID:-}"
+
+    if [ -n "${arg_c}" ] && [ -n "${env_c}" ] && [ "${arg_c}" != "${env_c}" ] && [ -z "${arg_p}" ]; then
+        echo "ERROR: --cluster '${arg_c}' conflicts with active cluster-env CLUSTER_NAME='${env_c}'. Pass --project explicitly or switch cluster-env." >&2
+        exit 1
+    fi
+
+    c="${arg_c:-${env_c}}"
+    if [ -n "${arg_p}" ]; then
+        p="${arg_p}"
+    elif [ -z "${arg_c}" ] || [ "${arg_c}" = "${env_c}" ]; then
+        p="${env_p}"
+    else
+        p=""
+    fi
+
+    if [ -z "${c}" ]; then
+        echo "ERROR: cluster name required. Enter 'just cluster-env' or pass --cluster <name>." >&2
+        exit 1
+    fi
+
+    root="{{ justfile_directory() }}"
+    registry_file="${root}/config/clusters/${c}.yaml"
+    registry_project=""
+    kops_state=""
+    if [ -z "${arg_c}" ] || [ "${arg_c}" = "${env_c}" ]; then
+        kops_state="${KOPS_STATE_STORE:-}"
+    fi
+    if [ -f "${registry_file}" ]; then
+        registry_project=$(yq -r '.gcp_project // ""' "${registry_file}")
+        reg_state=$(yq -r '.kops_state // ""' "${registry_file}")
+        [ -n "${reg_state}" ] && kops_state="${reg_state}"
+    fi
+    [ -z "${kops_state}" ] && kops_state="gs://kops-state-${c}"
+
+    bundle_dir=""
+    if [ -f "${root}/config/kops/${c}/cluster.yaml" ] && [ -f "${root}/config/kops/${c}/instancegroups.yaml" ]; then
+        bundle_dir="${root}/config/kops/${c}"
+    else
+        match_count=0
+        for cand_yaml in "${root}"/config/kops/*/cluster.yaml; do
+            [ -f "${cand_yaml}" ] || continue
+            cand_dir=$(dirname "${cand_yaml}")
+            [ "$(basename "${cand_dir}")" = "_starter" ] && continue
+            [ -f "${cand_dir}/instancegroups.yaml" ] || continue
+            cand_base=$(yq -r '.spec.configBase // ""' "${cand_yaml}")
+            if [[ "${cand_base}" == "${kops_state}/"* ]] || [ "${cand_base}" = "${kops_state}" ]; then
+                bundle_dir="${cand_dir}"
+                match_count=$((match_count + 1))
+            fi
+        done
+        if [ "${match_count}" -gt 1 ]; then
+            echo "ERROR: multiple kOps bundles match state store '${kops_state}' for cluster '${c}'." >&2
+            exit 1
+        fi
+    fi
+
+    if [ -z "${bundle_dir}" ] || [ ! -f "${bundle_dir}/cluster.yaml" ] || [ ! -f "${bundle_dir}/instancegroups.yaml" ]; then
+        echo "ERROR: kOps manifest bundle not found for cluster '${c}' under ${root}/config/kops/." >&2
+        exit 1
+    fi
+
+    cluster_yaml="${bundle_dir}/cluster.yaml"
+    igs_yaml="${bundle_dir}/instancegroups.yaml"
+    manifest_project=$(yq -r '.spec.project // ""' "${cluster_yaml}")
+    kops_cluster=$(yq -r '.metadata.name // ""' "${cluster_yaml}")
+
+    if [ -z "${kops_cluster}" ] || [ -z "${manifest_project}" ]; then
+        echo "ERROR: missing metadata.name or spec.project in ${cluster_yaml}." >&2
+        exit 1
+    fi
+    if [ -z "${p}" ]; then
+        echo "ERROR: GCP project ID required. Enter 'just cluster-env' or pass --project <id>." >&2
+        exit 1
+    fi
+    if [ "${p}" != "${manifest_project}" ]; then
+        echo "ERROR: project '${p}' does not match spec.project '${manifest_project}' in ${cluster_yaml}." >&2
+        exit 1
+    fi
+    if [ -n "${registry_project}" ] && [ "${p}" != "${registry_project}" ]; then
+        echo "ERROR: project '${p}' does not match gcp_project '${registry_project}' in ${registry_file}." >&2
+        exit 1
+    fi
+
+    ig_tsv=$(yq -r '
+        select(.kind == "InstanceGroup")
+        | "\(.spec.role)\t\(.metadata.name)\t\(.spec.minSize // 0)\t\(.spec.zones | join(","))"
+    ' "${igs_yaml}")
+    if [ -z "${ig_tsv}" ]; then
+        echo "ERROR: no InstanceGroup entries found in ${igs_yaml}." >&2
+        exit 1
+    fi
+
+    migs_json=$(gcloud compute instance-groups managed list --project="${p}" --format=json)
+    templates_json=$(gcloud compute instance-templates list --project="${p}" --format=json)
+
+    resolve_mig() {
+        local target_ig="$1" target_zone="$2"
+        jq -rn \
+            --argjson migs "${migs_json}" \
+            --argjson templates "${templates_json}" \
+            --arg cluster "${kops_cluster}" \
+            --arg ig "${target_ig}" \
+            --arg zone "${target_zone}" '
+            (($templates | map({(.selfLink // .name): ., (.name): .}) | add) // {}) as $tpl_map
+            | ($zone | split("-") | last) as $zlet
+            | ($cluster | ascii_downcase | gsub("[^a-z0-9-]"; "-")) as $safe_cluster
+            | ($ig | ascii_downcase | gsub("[^a-z0-9-]"; "-")) as $safe_ig
+            | (($zlet + "-" + $safe_ig + "-" + ($safe_cluster[0:10]))[0:55]) as $expected_prefix
+            | [ $migs[]
+                | select(((.zone // "") | split("/") | last) == $zone)
+                | . as $m
+                | ($tpl_map[$m.instanceTemplate] // $tpl_map[($m.instanceTemplate // "" | split("/") | last)] // null) as $t
+                | (($t.properties.metadata.items // []) | map({(.key): .value}) | add // {}) as $meta
+                | ($t.properties.labels // {}) as $labels
+                | ($meta["cluster-name"] // $labels["k8s-io-cluster-name"] // "") as $tpl_cluster
+                | (
+                    $labels["kops-k8s-io-instancegroup"]
+                    // $labels["kops.k8s.io/instancegroup"]
+                    // $meta["instance-group-name"]
+                    // (try ($meta["kube-env"] // "" | capture("(^|\\n)INSTANCE_GROUP_NAME:[[:space:]]*[\u0027\"]?(?<v>[^\n\u0027\"]+)").v) catch "")
+                    // (try ($meta["startup-script"] // "" | capture("InstanceGroupName:[[:space:]]*[\u0027\"]?(?<v>[^\n\u0027\"]+)").v) catch "")
+                    // ""
+                  ) as $tpl_ig
+                | select(
+                    (if $tpl_cluster != "" then ($tpl_cluster == $cluster) else ($m.name | startswith($expected_prefix)) end)
+                    and
+                    (if $tpl_ig != "" then ($tpl_ig == $ig) else ($m.name | startswith($expected_prefix)) end)
+                )
+                | "\(.name)\t\(.targetSize // 0)"
+            ]
+            | if length == 1 then .[0] else error("expected 1 MIG match for \($ig) in \($zone), got \(length)") end
+        '
+    }
+
+    master_plan=()
+    node_plan=()
+    while IFS=$'\t' read -r role ig_name min_size zones_csv; do
+        [ -n "${ig_name}" ] || continue
+        IFS=',' read -r -a zones <<< "${zones_csv}"
+        num_zones="${#zones[@]}"
+
+        zone_migs=()
+        zone_curs=()
+        ig_cur_total=0
+        for zone in "${zones[@]}"; do
+            [ -n "${zone}" ] || continue
+            resolved=$(resolve_mig "${ig_name}" "${zone}")
+            mig="${resolved%%$'\t'*}"
+            cur_size="${resolved#*$'\t'}"
+            zone_migs+=("${mig}")
+            zone_curs+=("${cur_size}")
+            ig_cur_total=$((ig_cur_total + cur_size))
+        done
+
+        if [ "${ig_cur_total}" -ge "${min_size}" ]; then
+            echo "InstanceGroup '${ig_name}' already at ${ig_cur_total} >= minSize ${min_size}; skipping."
+            continue
+        fi
+
+        base=$((min_size / num_zones))
+        rem=$((min_size % num_zones))
+        deficit=$((min_size - ig_cur_total))
+        zone_targets=()
+        for idx in "${!zones[@]}"; do
+            share=$((base + (idx < rem ? 1 : 0)))
+            cur="${zone_curs[${idx}]}"
+            if [ "${cur}" -lt "${share}" ] && [ "${deficit}" -gt 0 ]; then
+                add=$((share - cur))
+                [ "${add}" -gt "${deficit}" ] && add="${deficit}"
+                zone_targets+=("$((cur + add))")
+                deficit=$((deficit - add))
+            else
+                zone_targets+=("${cur}")
+            fi
+        done
+        if [ "${deficit}" -gt 0 ]; then
+            for idx in "${!zones[@]}"; do
+                [ "${deficit}" -eq 0 ] && break
+                zone_targets[${idx}]=$((zone_targets[${idx}] + 1))
+                deficit=$((deficit - 1))
+            done
+        fi
+
+        for idx in "${!zones[@]}"; do
+            cur="${zone_curs[${idx}]}"
+            target="${zone_targets[${idx}]}"
+            if [ "${target}" -gt "${cur}" ]; then
+                entry="${role}"$'\t'"${ig_name}"$'\t'"${zones[${idx}]}"$'\t'"${zone_migs[${idx}]}"$'\t'"${cur}"$'\t'"${target}"
+                if [ "${role}" = "Master" ]; then
+                    master_plan+=("${entry}")
+                else
+                    node_plan+=("${entry}")
+                fi
+            fi
+        done
+    done <<< "${ig_tsv}"
+
+    resumed_masters=()
+    for entry in "${master_plan[@]+"${master_plan[@]}"}"; do
+        IFS=$'\t' read -r _role _ig zone mig cur target <<< "${entry}"
+        echo "Resizing Master MIG '${mig}' (${zone}, current=${cur}) to ${target}..."
+        gcloud compute instance-groups managed resize "${mig}" \
+            --size="${target}" --zone="${zone}" --project="${p}" --quiet
+        resumed_masters+=("${mig}"$'\t'"${zone}")
+    done
+
+    if [ "${#resumed_masters[@]}" -gt 0 ]; then
+        for entry in "${resumed_masters[@]}"; do
+            IFS=$'\t' read -r mig zone <<< "${entry}"
+            echo "Waiting for Master MIG '${mig}' (${zone}) to stabilize..."
+            gcloud compute instance-groups managed wait-until --stable "${mig}" \
+                --zone="${zone}" --project="${p}" --quiet
+        done
+    fi
+
+    resumed_nodes=()
+    for entry in "${node_plan[@]+"${node_plan[@]}"}"; do
+        IFS=$'\t' read -r _role _ig zone mig cur target <<< "${entry}"
+        echo "Resizing Node MIG '${mig}' (${zone}, current=${cur}) to ${target}..."
+        gcloud compute instance-groups managed resize "${mig}" \
+            --size="${target}" --zone="${zone}" --project="${p}" --quiet
+        resumed_nodes+=("${mig}"$'\t'"${zone}")
+    done
+
+    if [ "${#resumed_nodes[@]}" -gt 0 ]; then
+        for entry in "${resumed_nodes[@]}"; do
+            IFS=$'\t' read -r mig zone <<< "${entry}"
+            echo "Waiting for Node MIG '${mig}' (${zone}) to stabilize..."
+            gcloud compute instance-groups managed wait-until --stable "${mig}" \
+                --zone="${zone}" --project="${p}" --quiet
+        done
+    fi
+
+    echo "Cluster '${c}' (${kops_cluster}) VMs are up."
+    if grep -qE '^[[:space:]]*name:[[:space:]]*stateful-db' "${igs_yaml}"; then
+        echo "Next: sync database pool labels/taints and validate:"
+        echo "  just gcp-cluster sync-node-pools --cluster ${c} --kops-name ${kops_cluster}"
+        echo "  just gcp-cluster validate-cluster --cluster ${c} --kops-name ${kops_cluster}"
+    else
+        echo "Next: run 'just gcp-cluster validate-cluster --cluster ${c} --kops-name ${kops_cluster}' once nodes are Ready."
+    fi
